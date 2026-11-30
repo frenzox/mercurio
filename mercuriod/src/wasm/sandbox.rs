@@ -590,14 +590,14 @@ mod tests {
         let mut store = Store::new(&Engine::default(), state);
         store.limiter(|state| &mut state.limits);
 
-        let first = Memory::new(&mut store, MemoryType::new(40, None)).unwrap();
-        let second = Memory::new(&mut store, MemoryType::new(40, None)).unwrap();
+        let first = Memory::new(&mut store, MemoryType::new(40, None).unwrap()).unwrap();
+        let second = Memory::new(&mut store, MemoryType::new(40, None).unwrap()).unwrap();
         // 80 pages of 100 are taken, whichever memory asks for more
-        assert!(Memory::new(&mut store, MemoryType::new(40, None)).is_err());
+        assert!(Memory::new(&mut store, MemoryType::new(40, None).unwrap()).is_err());
         assert!(second.grow(&mut store, 30).is_err());
         assert!(first.grow(&mut store, 20).is_ok());
         assert!(second.grow(&mut store, 1).is_err());
-        assert!(Memory::new(&mut store, MemoryType::new(0, None)).is_ok());
+        assert!(Memory::new(&mut store, MemoryType::new(0, None).unwrap()).is_ok());
     }
 
     #[test]

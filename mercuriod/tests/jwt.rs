@@ -147,7 +147,7 @@ fn token_with(secret: &str, sub: &str, exp: u64) -> String {
     encode(
         &Header::new(Algorithm::HS256),
         &json!({ "sub": sub, "exp": exp }),
-        &EncodingKey::from_secret(secret.as_bytes()),
+        &EncodingKey::from_secret(secret.as_bytes()).unwrap(),
     )
     .unwrap()
 }

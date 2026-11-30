@@ -103,7 +103,7 @@ impl Verifier {
             if secret.len() < 32 {
                 return Err(format!("{path}: the secret must be at least 32 bytes long"));
             }
-            Keys::File(DecodingKey::from_secret(secret))
+            Keys::File(DecodingKey::from_secret(secret).map_err(|e| format!("{path}: {e}"))?)
         } else if let Some(path) = &config.public_key_file {
             let pem = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
             match family {
@@ -683,7 +683,7 @@ mod tests {
         encode(
             &Header::new(Algorithm::HS256),
             claims,
-            &EncodingKey::from_secret(&secret()),
+            &EncodingKey::from_secret(&secret()).unwrap(),
         )
         .unwrap()
     }
@@ -874,7 +874,7 @@ mod tests {
         let token = encode(
             &Header::new(Algorithm::HS256),
             &claims,
-            &EncodingKey::from_secret(&public_key),
+            &EncodingKey::from_secret(&public_key).unwrap(),
         )
         .unwrap();
         let config = public_key_config("rsa.pub", Algorithm::RS256);
