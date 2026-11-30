@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.2](https://github.com/frenzox/mercurio/compare/mercuriod-v0.5.1...mercuriod-v0.5.2) - 2026-11-30
+
+### Other
+
+- *(deps)* bump the cargo group and adapt to the new APIs
+
 ## [0.5.1](https://github.com/frenzox/mercurio/compare/mercuriod-v0.5.0...mercuriod-v0.5.1) - 2026-11-11
 
 ### Added

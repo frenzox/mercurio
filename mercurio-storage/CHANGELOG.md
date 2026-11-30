@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1](https://github.com/frenzox/mercurio/compare/mercurio-storage-v0.4.0...mercurio-storage-v0.4.1) - 2026-11-30
+
+### Other
+
+- *(deps)* bump the cargo group and adapt to the new APIs
+
 ## [0.4.0](https://github.com/frenzox/mercurio/compare/mercurio-storage-v0.3.3...mercurio-storage-v0.4.0) - 2026-11-11
 
 ### Added
