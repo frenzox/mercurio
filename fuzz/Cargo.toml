@@ -13,6 +13,7 @@ arbitrary = { version = "1", features = ["derive"] }
 bytes = "1"
 mercurio-core = { path = "../mercurio-core" }
 mercurio-packets = { path = "../mercurio-packets" }
+mercurio-scram = { path = "../mercurio-scram" }
 
 # Kept out of the main workspace, as it builds on nightly with sanitizers
 [workspace]
@@ -49,6 +50,13 @@ bench = false
 [[bin]]
 name = "message_properties"
 path = "fuzz_targets/message_properties.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "scram"
+path = "fuzz_targets/scram.rs"
 test = false
 doc = false
 bench = false
