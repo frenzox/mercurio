@@ -22,9 +22,10 @@ use mercurio_client::{
     PendingPublish, ProtocolVersion, QoS, SubscriptionOptions, Will,
 };
 use mercurio_core::message::unix_millis;
-use mercurio_core::topic::topic_matches_filter;
+use mercurio_core::topic::{topic_matches_filter, validate_subscribe_filter};
 use mercurio_server::server::LocalConnector;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use tracing::{error, info, warn};
 
 use crate::config::{BridgeConfig, BridgeProtocol, Direction};
@@ -39,10 +40,22 @@ const RETRY: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs
 const IN_FLIGHT: u16 = 100;
 
 /// Messages sent to an MQTT 3.1.1 remote broker remembered to recognise its
-/// echo
+/// echo (as fixed 32-byte SHA-256 digests so large payloads are not retained)
 // ponytail: a fixed window; an identical message published on the remote
 // broker right after one was forwarded is taken for the echo and dropped
 const ECHO_WINDOW: usize = 1000;
+
+/// How long a remote link must stay up before reconnect backoff resets, so a
+/// broker that disconnects right after SUBSCRIBE does not cause a tight loop.
+const HEALTHY_UPTIME: Duration = Duration::from_secs(10);
+
+fn echo_digest(topic: &str, payload: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update((topic.len() as u64).to_be_bytes());
+    hasher.update(topic.as_bytes());
+    hasher.update(payload);
+    hasher.finalize().into()
+}
 
 /// What one side subscribes to, and how the topics it receives are renamed
 /// for the other side.
@@ -83,17 +96,42 @@ fn routes(config: &BridgeConfig) -> Result<(Vec<Route>, Vec<Route>), String> {
                 config.name, n, topic.pattern
             )
         })?;
+        for (field, prefix) in [
+            ("local_prefix", &topic.local_prefix),
+            ("remote_prefix", &topic.remote_prefix),
+        ] {
+            if prefix.contains(['+', '#', '\0']) {
+                return Err(format!(
+                    "Bridge {}: {field} `{prefix}` cannot contain wildcards or NUL",
+                    config.name
+                ));
+            }
+        }
         if topic.direction != Direction::In {
+            let filter = format!("{}{}", topic.local_prefix, topic.pattern);
+            validate_subscribe_filter(&filter).map_err(|e| {
+                format!(
+                    "Bridge {}: invalid outbound filter `{filter}`: {e}",
+                    config.name
+                )
+            })?;
             outbound.push(Route {
-                filter: format!("{}{}", topic.local_prefix, topic.pattern),
+                filter,
                 qos,
                 strip: topic.local_prefix.clone(),
                 add: topic.remote_prefix.clone(),
             });
         }
         if topic.direction != Direction::Out {
+            let filter = format!("{}{}", topic.remote_prefix, topic.pattern);
+            validate_subscribe_filter(&filter).map_err(|e| {
+                format!(
+                    "Bridge {}: invalid inbound filter `{filter}`: {e}",
+                    config.name
+                )
+            })?;
             inbound.push(Route {
-                filter: format!("{}{}", topic.remote_prefix, topic.pattern),
+                filter,
                 qos,
                 strip: topic.remote_prefix.clone(),
                 add: topic.local_prefix.clone(),
@@ -307,6 +345,12 @@ fn addresses(config: &BridgeConfig) -> Result<Vec<(String, u16)>, String> {
             "Bridge {}: needs `host` or `addresses`",
             config.name
         ))?;
+        if host.is_empty() || config.port == 0 {
+            return Err(format!(
+                "Bridge {}: invalid host `{host}` or port {}",
+                config.name, config.port
+            ));
+        }
         return Ok(vec![(host, config.port)]);
     }
     config
@@ -315,12 +359,18 @@ fn addresses(config: &BridgeConfig) -> Result<Vec<(String, u16)>, String> {
         .map(|address| {
             let (host, port) = address
                 .rsplit_once(':')
-                .and_then(|(host, port)| Some((host, port.parse().ok()?)))
+                .and_then(|(host, port)| Some((host, port.parse::<u16>().ok().filter(|p| *p != 0)?)))
                 .ok_or(format!(
                     "Bridge {}: `{address}` is not host:port",
                     config.name
                 ))?;
             let host = host.trim_start_matches('[').trim_end_matches(']');
+            if host.is_empty() {
+                return Err(format!(
+                    "Bridge {}: `{address}` is missing a host",
+                    config.name
+                ));
+            }
             Ok((host.to_string(), port))
         })
         .collect()
@@ -333,8 +383,9 @@ pub struct Bridge {
     state_topic: Option<String>,
     /// The same on the remote broker, when it gets the state too
     remote_state_topic: Option<String>,
-    /// Recently forwarded messages, with an MQTT 3.1.1 remote broker
-    echoes: Option<Mutex<VecDeque<(String, Bytes)>>>,
+    /// SHA-256 digests of recently forwarded messages that could echo back
+    /// from an MQTT 3.1.1 remote broker
+    echoes: Option<Mutex<VecDeque<[u8; 32]>>>,
     outbound: Vec<Route>,
     inbound: Vec<Route>,
     local_options: ConnectOptions,
@@ -373,6 +424,18 @@ struct Pipeline {
     acks: VecDeque<AckToken>,
 }
 
+impl Pipeline {
+    /// Drops all `AckToken`s belonging to a previous client connection so a
+    /// freshly connected `MqttClient` (whose delivery/packet IDs start at 1)
+    /// cannot accidentally acknowledge unrelated new messages.
+    fn clear_acks(&mut self) {
+        self.acks.clear();
+        for message in &mut self.messages {
+            message.ack = None;
+        }
+    }
+}
+
 /// Why forwarding in one direction stopped.
 #[derive(Debug, PartialEq)]
 enum Stop {
@@ -398,6 +461,10 @@ impl Bridge {
             self.notify(&local, "0").await;
             self.forward_through(&local, &mut remotes, &mut outgoing, &mut retry)
                 .await;
+            outgoing.clear_acks();
+            if self.broker_stopped.load(Ordering::Relaxed) {
+                break;
+            }
             warn!("Bridge {}: connection to this broker lost", self.name);
         }
     }
@@ -430,9 +497,15 @@ impl Bridge {
         retry: &mut Backoff,
     ) {
         for (address, options) in remotes {
+            if self.broker_stopped.load(Ordering::Relaxed) {
+                return;
+            }
             let remote = match MqttClient::connect(options.clone()).await {
                 Ok(remote) => remote,
                 Err(e) => {
+                    if self.broker_stopped.load(Ordering::Relaxed) {
+                        return;
+                    }
                     let delay = retry.next_delay();
                     warn!(
                         "Bridge {}: connecting to {} failed, trying the next address in {:?}: {}",
@@ -444,7 +517,10 @@ impl Bridge {
             };
             if self.subscribe(&remote, &self.inbound).await {
                 info!("Bridge {} connected to {}", self.name, address);
-                retry.reset();
+                let connected_at = tokio::time::Instant::now();
+                if let Some(echoes) = &self.echoes {
+                    echoes.lock().unwrap().clear();
+                }
                 self.status.set(true, Some(address.as_str()));
                 self.notify(local, "1").await;
                 self.notify_remote(&remote, "1").await;
@@ -459,6 +535,9 @@ impl Bridge {
                         stop == Stop::DestinationFailed
                     }
                 };
+                if connected_at.elapsed() >= HEALTHY_UPTIME {
+                    retry.reset();
+                }
                 self.status.set(false, None);
                 if local_closed {
                     // A clean DISCONNECT discards the will
@@ -470,6 +549,9 @@ impl Bridge {
                 self.notify(local, "0").await;
             }
             let _ = remote.disconnect().await;
+            if self.broker_stopped.load(Ordering::Relaxed) {
+                return;
+            }
             tokio::time::sleep(retry.next_delay()).await;
         }
     }
@@ -607,22 +689,27 @@ impl Bridge {
                             ack,
                             ..
                         } => {
-                            let Some(topic) =
-                                self.take(&topic, &payload, &subscription_ids, routes, outbound)
-                            else {
+                            let targets =
+                                self.take(&topic, &payload, &subscription_ids, routes, outbound);
+                            if targets.is_empty() {
                                 if let Some(token) = ack {
                                     pipeline.acks.push_back(token);
                                 }
                                 continue;
-                            };
-                            pipeline.messages.push_back(Message {
-                                topic,
-                                payload,
-                                qos,
-                                retain,
-                                properties,
-                                ack,
-                            });
+                            }
+                            let last_idx = targets.len() - 1;
+                            for (idx, target) in targets.into_iter().enumerate() {
+                                pipeline.messages.push_back(Message {
+                                    topic: target,
+                                    payload: payload.clone(),
+                                    qos,
+                                    retain,
+                                    properties: properties.clone(),
+                                    // Acknowledge the source only once every
+                                    // matching route's forward succeeds
+                                    ack: if idx == last_idx { ack } else { None },
+                                });
+                            }
                         }
                         Event::Disconnected { reason } => {
                             warn!("Bridge {} disconnected: {:?}", self.name, reason);
@@ -642,7 +729,7 @@ impl Bridge {
         Stop::DestinationFailed
     }
 
-    /// The topic a message received on `topic` is forwarded to, or `None`
+    /// The topics a message received on `topic` is forwarded to, or empty
     /// if it isn't forwarded: no route covers it, or it is the echo of a
     /// message forwarded to an MQTT 3.1.1 remote broker.
     fn take(
@@ -652,38 +739,65 @@ impl Bridge {
         subscription_ids: &[u32],
         routes: &[Route],
         outbound: bool,
-    ) -> Option<String> {
-        // MQTT 3.1.1 brokers send no subscription identifiers
-        let route = match subscription_ids.first() {
-            Some(id) => (*id as usize).checked_sub(1).and_then(|i| routes.get(i)),
-            None => routes
+    ) -> Vec<String> {
+        let mut renamed_targets = Vec::new();
+        if !subscription_ids.is_empty() {
+            for &id in subscription_ids {
+                let route = (id as usize).checked_sub(1).and_then(|i| routes.get(i));
+                if let Some(renamed) = forwarded_topic(route, topic, outbound) {
+                    if !renamed_targets.contains(&renamed) {
+                        renamed_targets.push(renamed);
+                    }
+                }
+            }
+        } else {
+            // MQTT 3.1.1 brokers send no subscription identifiers
+            for route in routes
                 .iter()
-                .find(|r| topic_matches_filter(topic, &r.filter)),
-        };
-        let Some(renamed) = forwarded_topic(route, topic, outbound) else {
+                .filter(|r| topic_matches_filter(topic, &r.filter))
+            {
+                if let Some(renamed) = forwarded_topic(Some(route), topic, outbound) {
+                    if !renamed_targets.contains(&renamed) {
+                        renamed_targets.push(renamed);
+                    }
+                }
+            }
+        }
+        if renamed_targets.is_empty() {
             self.status.count_dropped();
             warn!(
                 "Bridge {}: dropping `{}`, which no route covers",
                 self.name, topic
             );
-            return None;
-        };
+            return Vec::new();
+        }
         if let Some(echoes) = &self.echoes {
             let mut echoes = echoes.lock().unwrap();
             if outbound {
-                if echoes.len() == ECHO_WINDOW {
-                    echoes.pop_front();
+                for renamed in &renamed_targets {
+                    // Only remember digests that match an inbound route and can
+                    // actually echo back from the 3.1.1 remote broker
+                    if self
+                        .inbound
+                        .iter()
+                        .any(|r| topic_matches_filter(renamed, &r.filter))
+                    {
+                        if echoes.len() == ECHO_WINDOW {
+                            echoes.pop_front();
+                        }
+                        echoes.push_back(echo_digest(renamed, payload));
+                    }
                 }
-                echoes.push_back((renamed.clone(), payload.clone()));
-            } else if let Some(position) =
-                echoes.iter().position(|(t, p)| t == topic && p == payload)
-            {
-                // The remote broker sent back what was forwarded
-                echoes.remove(position);
-                return None;
+            } else {
+                let digest = echo_digest(topic, payload);
+                if let Some(position) = echoes.iter().position(|d| *d == digest) {
+                    // The remote broker sent back what was forwarded
+                    echoes.remove(position);
+                    return Vec::new();
+                }
             }
         }
-        Some(renamed)
+        renamed_targets
     }
 }
 
@@ -812,14 +926,51 @@ mod tests {
         let payload = bytes::Bytes::from("x");
         assert!(bridge
             .take("b/x", &payload, &[], &bridge.outbound, true)
-            .is_none());
-        assert!(bridge
-            .take("a/x", &payload, &[], &bridge.outbound, true)
-            .is_some());
+            .is_empty());
+        assert_eq!(
+            bridge.take("a/x", &payload, &[], &bridge.outbound, true),
+            vec!["a/x"]
+        );
         let entry = serde_json::to_value(bridge.status.entry(0)).unwrap();
         assert_eq!(entry["dropped"], 1, "{entry}");
         assert_eq!(entry["forwardedOut"], 0, "{entry}");
         assert_eq!(entry["forwardedIn"], 0, "{entry}");
+    }
+
+    #[test]
+    fn test_out_only_routes_do_not_pollute_311_echoes_and_overlapping_routes_both_forward() {
+        let bridge = prepared(
+            r#"
+            protocol_version = "mqttv311"
+            [[bridges.topics]]
+            pattern = "out/#"
+            direction = "out"
+            [[bridges.topics]]
+            pattern = "both/#"
+            direction = "both"
+            [[bridges.topics]]
+            pattern = "both/alerts/#"
+            direction = "out"
+            remote_prefix = "urgent/"
+            "#,
+        );
+        let payload = bytes::Bytes::from("hello");
+        // Out-only traffic must not populate echoes
+        assert_eq!(
+            bridge.take("out/1", &payload, &[], &bridge.outbound, true),
+            vec!["out/1"]
+        );
+        assert!(bridge.echoes.as_ref().unwrap().lock().unwrap().is_empty());
+
+        // Overlapping outbound routes produce both targets, and bidirectional target enters echoes
+        let targets = bridge.take("both/alerts/1", &payload, &[], &bridge.outbound, true);
+        assert_eq!(targets, vec!["both/alerts/1", "urgent/both/alerts/1"]);
+        assert_eq!(bridge.echoes.as_ref().unwrap().lock().unwrap().len(), 1);
+        // Echo from remote is suppressed
+        assert!(bridge
+            .take("both/alerts/1", &payload, &[], &bridge.inbound, false)
+            .is_empty());
+        assert!(bridge.echoes.as_ref().unwrap().lock().unwrap().is_empty());
     }
 
     #[test]
