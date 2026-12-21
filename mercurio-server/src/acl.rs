@@ -154,6 +154,15 @@ impl AclFile {
                 rest = &rest[at + skip..];
             }
             filter.push_str(rest);
+            // A pattern outside the `$` system namespace (`$CONTROL`, `$SYS`,
+            // `$share`) must not grant access to one through a substituted
+            // client id or user name.
+            if pattern.grant != Grant::Deny
+                && !pattern.filter.starts_with('$')
+                && filter.starts_with('$')
+            {
+                continue;
+            }
             rules.push(Rule {
                 grant: pattern.grant,
                 filter,
@@ -367,6 +376,34 @@ mod tests {
                 .await,
             Decision::Deny
         );
+    }
+
+    #[tokio::test]
+    async fn test_pattern_substitution_cannot_enter_dollar_namespaces() {
+        let acl = AclFile::parse("pattern readwrite %c/#\npattern readwrite %u/#").unwrap();
+
+        let control_client = client("$CONTROL", Some("alice"));
+        assert!(!acl.allows(&control_client, "$CONTROL/broker/v1", Access::Write));
+        assert_eq!(
+            acl.authorize_control(&control_client, "$CONTROL/broker/v1")
+                .await,
+            Decision::Deny
+        );
+
+        let sys_client = client("$SYS", None);
+        assert!(!acl.allows(&sys_client, "$SYS/broker/version", Access::Read));
+
+        let control_user = client("dev1", Some("$CONTROL"));
+        assert_eq!(
+            acl.authorize_control(&control_user, "$CONTROL/broker/v1")
+                .await,
+            Decision::Deny
+        );
+
+        // Normal identities still match, and explicit `$` patterns still work.
+        assert!(acl.allows(&client("dev1", None), "dev1/status", Access::Write));
+        let explicit = AclFile::parse("pattern read $SYS/broker/%c").unwrap();
+        assert!(explicit.allows(&client("version", None), "$SYS/broker/version", Access::Read));
     }
 
     #[test]
