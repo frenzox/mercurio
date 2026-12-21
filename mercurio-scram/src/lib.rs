@@ -8,6 +8,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+use zeroize::Zeroize;
 
 /// The mechanism's name, the MQTT Authentication Method.
 pub const MECHANISM: &str = "SCRAM-SHA-256";
@@ -16,6 +17,10 @@ pub const MECHANISM: &str = "SCRAM-SHA-256";
 /// that asks for fewer, as their only use would be to make its proof
 /// cheaper to guess passwords from.
 pub const MIN_ITERATIONS: u32 = 4096;
+
+/// The most PBKDF2 iterations [`ScramClient`] accepts from a server, so a
+/// malicious peer cannot lock up the client's CPU with `i=u32::MAX`.
+pub const MAX_ITERATIONS: u32 = 5_000_000;
 
 /// PBKDF2 iterations for new credentials.
 ///
@@ -42,6 +47,7 @@ const NONCE_LEN: usize = 18;
 
 /// The GS2 header of a client that does not use channel binding.
 const GS2_HEADER: &str = "n,,";
+const GS2_HEADER_SUPPORTED_UNUSED: &str = "y,,";
 const GS2_HEADER_TLS_EXPORTER: &str = "p=tls-exporter,,";
 
 pub const MECHANISM_PLUS: &str = "SCRAM-SHA-256-PLUS";
@@ -50,12 +56,33 @@ pub const TLS_EXPORTER_LABEL: &[u8] = b"EXPORTER-Channel-Binding";
 pub const TLS_EXPORTER_LEN: usize = 32;
 
 /// What the client puts in the GS2 header.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum ClientBinding {
     /// `n`: the client does not support channel binding
     Unsupported,
+    /// `y`: the client supports channel binding and believes the server does
+    /// not, so a server that does can detect a downgrade (RFC 5802 §6)
+    SupportedButUnused,
     /// `p=tls-exporter`, bound to this data
     TlsExporter([u8; TLS_EXPORTER_LEN]),
+}
+
+impl fmt::Debug for ClientBinding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ClientBinding::Unsupported => f.write_str("Unsupported"),
+            ClientBinding::SupportedButUnused => f.write_str("SupportedButUnused"),
+            ClientBinding::TlsExporter(_) => f.write_str("TlsExporter(<redacted>)"),
+        }
+    }
+}
+
+impl Drop for ClientBinding {
+    fn drop(&mut self) {
+        if let ClientBinding::TlsExporter(data) = self {
+            data.zeroize();
+        }
+    }
 }
 
 impl ClientBinding {
@@ -63,10 +90,13 @@ impl ClientBinding {
     fn channel_binding(&self) -> String {
         match self {
             ClientBinding::Unsupported => STANDARD.encode(GS2_HEADER),
+            ClientBinding::SupportedButUnused => STANDARD.encode(GS2_HEADER_SUPPORTED_UNUSED),
             ClientBinding::TlsExporter(data) => {
                 let mut bytes = GS2_HEADER_TLS_EXPORTER.as_bytes().to_vec();
                 bytes.extend_from_slice(data);
-                STANDARD.encode(bytes)
+                let encoded = STANDARD.encode(&bytes);
+                bytes.zeroize();
+                encoded
             }
         }
     }
@@ -74,6 +104,7 @@ impl ClientBinding {
     fn gs2_header(&self) -> &'static str {
         match self {
             ClientBinding::Unsupported => GS2_HEADER,
+            ClientBinding::SupportedButUnused => GS2_HEADER_SUPPORTED_UNUSED,
             ClientBinding::TlsExporter(_) => GS2_HEADER_TLS_EXPORTER,
         }
     }
@@ -106,8 +137,12 @@ fn sha256(data: &[u8]) -> Key {
 /// prepared by SASLprep (RFC 4013) when it can be, and taken as it is when
 /// SASLprep refuses it, as other implementations do.
 pub fn salted_password(password: &str, salt: &[u8], iterations: u32) -> Key {
-    let prepared = stringprep::saslprep(password).unwrap_or(password.into());
-    pbkdf2::pbkdf2_hmac_array::<Sha256, KEY_LEN>(prepared.as_bytes(), salt, iterations)
+    let mut prepared = stringprep::saslprep(password)
+        .map(std::borrow::Cow::into_owned)
+        .unwrap_or_else(|_| password.to_owned());
+    let key = pbkdf2::pbkdf2_hmac_array::<Sha256, KEY_LEN>(prepared.as_bytes(), salt, iterations);
+    prepared.zeroize();
+    key
 }
 
 /// `ClientKey := HMAC(SaltedPassword, "Client Key")`
@@ -151,12 +186,17 @@ pub struct StoredCredentials {
 impl StoredCredentials {
     /// The credentials of `password` with this salt and iteration count.
     pub fn derive(password: &str, salt: &[u8], iterations: u32) -> Self {
-        let salted = salted_password(password, salt, iterations);
+        let mut salted = salted_password(password, salt, iterations);
+        let mut ckey = client_key(&salted);
+        let skey = stored_key(&ckey);
+        let srvkey = server_key(&salted);
+        ckey.zeroize();
+        salted.zeroize();
         Self {
             salt: salt.to_vec(),
             iterations,
-            stored_key: stored_key(&client_key(&salted)),
-            server_key: server_key(&salted),
+            stored_key: skey,
+            server_key: srvkey,
         }
     }
 
@@ -179,6 +219,13 @@ impl StoredCredentials {
             stored_key: derive("stored key"),
             server_key: derive("server key"),
         }
+    }
+}
+
+impl Drop for StoredCredentials {
+    fn drop(&mut self) {
+        self.stored_key.zeroize();
+        self.server_key.zeroize();
     }
 }
 
@@ -234,7 +281,7 @@ impl FromStr for StoredCredentials {
         let (stored_key, server_key) = keys
             .split_once(':')
             .ok_or(invalid("SCRAM credentials lack the ServerKey"))?;
-        let iterations = iterations.parse().ok().filter(|&i| i > 0).ok_or(invalid(
+        let iterations = parse_posit_number(iterations).ok_or(invalid(
             "the SCRAM iteration count is not a positive number",
         ))?;
         let salt = STANDARD
@@ -307,6 +354,32 @@ fn valid_nonce(nonce: &str) -> bool {
             .all(|b| (0x21..=0x7e).contains(&b) && b != b',')
 }
 
+/// RFC 5802 `posit-number = %x31-39 *DIGIT` (no leading `+` or `0`).
+fn parse_posit_number(text: &str) -> Option<u32> {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() || !matches!(bytes[0], b'1'..=b'9') {
+        return None;
+    }
+    if !bytes[1..].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+/// Checks trailing optional extension attributes: rejects mandatory `m=`
+/// extensions and duplicate core attribute names.
+fn check_extensions(extensions: &[(char, &str)], forbidden: &[char]) -> Result<(), &'static str> {
+    for &(name, _) in extensions {
+        if name == 'm' {
+            return Err("mandatory extension is not supported");
+        }
+        if forbidden.contains(&name) {
+            return Err("duplicate SCRAM attribute");
+        }
+    }
+    Ok(())
+}
+
 /// A failure on the client's side of an exchange.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -319,6 +392,8 @@ pub enum Error {
     NonceMismatch,
     /// The server asks for fewer than [`MIN_ITERATIONS`].
     TooFewIterations(u32),
+    /// The server asks for more than [`MAX_ITERATIONS`].
+    TooManyIterations(u32),
     /// The server's signature is missing or does not prove it knows the
     /// credentials.
     InvalidServerSignature,
@@ -341,6 +416,10 @@ impl fmt::Display for Error {
                 f,
                 "the server asks for {i} SCRAM iterations, fewer than the {MIN_ITERATIONS} allowed"
             ),
+            Error::TooManyIterations(i) => write!(
+                f,
+                "the server asks for {i} SCRAM iterations, more than the {MAX_ITERATIONS} allowed"
+            ),
             Error::InvalidServerSignature => {
                 f.write_str("the server did not prove it knows the SCRAM credentials")
             }
@@ -352,13 +431,13 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// The client's side of SCRAM-SHA-256 exchanges, without channel binding.
+/// The client's side of SCRAM-SHA-256 and SCRAM-SHA-256-PLUS exchanges.
 ///
 /// Each exchange is [`start`](Self::start), [`respond`](Self::respond) to
 /// the server's first message, then [`finish`](Self::finish) with its
 /// final one, which proves the server knows the credentials. The client
-/// keeps the salted password of the last exchange, so the next one with
-/// the same salt and iteration count skips PBKDF2.
+/// keeps the salted password of the last verified exchange, so the next one
+/// with the same salt and iteration count skips PBKDF2.
 #[derive(Clone)]
 pub struct ScramClient {
     username: String,
@@ -368,11 +447,42 @@ pub struct ScramClient {
     state: ClientState,
 }
 
+impl Drop for ScramClient {
+    fn drop(&mut self) {
+        self.password.zeroize();
+        if let Some((_, _, ref mut key)) = self.salted {
+            key.zeroize();
+        }
+    }
+}
+
 #[derive(Clone)]
 enum ClientState {
     Idle,
-    SentFirst { nonce: String, first_bare: String },
-    SentFinal { server_signature: Key },
+    SentFirst {
+        nonce: String,
+        first_bare: String,
+        binding: ClientBinding,
+    },
+    SentFinal {
+        server_signature: Key,
+        pending_salted: Option<(Vec<u8>, u32, Key)>,
+    },
+}
+
+impl Drop for ClientState {
+    fn drop(&mut self) {
+        if let ClientState::SentFinal {
+            server_signature,
+            pending_salted,
+        } = self
+        {
+            server_signature.zeroize();
+            if let Some((_, _, ref mut key)) = pending_salted {
+                key.zeroize();
+            }
+        }
+    }
 }
 
 impl fmt::Debug for ScramClient {
@@ -413,12 +523,17 @@ impl ScramClient {
     /// without `,` and never used before. For tests; use
     /// [`start`](Self::start).
     pub fn start_with_nonce(&mut self, nonce: &str) -> Result<String, Error> {
+        if !valid_nonce(nonce) {
+            return Err(Error::Malformed("the client nonce is not valid"));
+        }
         let username = prepare_username(&self.username).ok_or(Error::InvalidUsername)?;
         let first_bare = format!("n={},r={nonce}", escape_username(&username));
-        let message = format!("{}{first_bare}", self.binding.gs2_header());
+        let binding = self.binding.clone();
+        let message = format!("{}{first_bare}", binding.gs2_header());
         self.state = ClientState::SentFirst {
             nonce: nonce.to_string(),
             first_bare,
+            binding,
         };
         Ok(message)
     }
@@ -426,8 +541,12 @@ impl ScramClient {
     /// Answers the `server-first-message` with the
     /// `client-final-message`, holding the proof.
     pub fn respond(&mut self, server_first: &[u8]) -> Result<String, Error> {
-        let ClientState::SentFirst { nonce, first_bare } =
-            std::mem::replace(&mut self.state, ClientState::Idle)
+        let prev_state = std::mem::replace(&mut self.state, ClientState::Idle);
+        let ClientState::SentFirst {
+            ref nonce,
+            ref first_bare,
+            ref binding,
+        } = prev_state
         else {
             return Err(Error::OutOfOrder);
         };
@@ -439,72 +558,112 @@ impl ScramClient {
         let attributes = attributes(server_first).ok_or(Error::Malformed(
             "the server's first message is not attributes",
         ))?;
-        let (combined, salt, iterations) = match attributes[..] {
+        let (combined, salt, iterations, rest) = match attributes.as_slice() {
             [('m', _), ..] => {
                 return Err(Error::Malformed("the server requires an extension"));
             }
-            [('r', combined), ('s', salt), ('i', iterations), ..] => (combined, salt, iterations),
+            [('r', combined), ('s', salt), ('i', iterations), rest @ ..] => {
+                (combined, salt, iterations, rest)
+            }
             _ => {
                 return Err(Error::Malformed(
                     "the server's first message lacks the nonce, salt or iteration count",
                 ))
             }
         };
-        if !combined.starts_with(&nonce) || combined.len() == nonce.len() || !valid_nonce(combined)
+        check_extensions(rest, &['r', 's', 'i']).map_err(Error::Malformed)?;
+        if !combined.starts_with(nonce.as_str())
+            || combined.len() == nonce.len()
+            || !valid_nonce(combined)
         {
             return Err(Error::NonceMismatch);
         }
         let salt = STANDARD
             .decode(salt)
             .map_err(|_| Error::Malformed("the salt is not base64"))?;
-        let iterations: u32 = iterations
-            .parse()
-            .map_err(|_| Error::Malformed("the iteration count is not a number"))?;
+        if salt.is_empty() {
+            return Err(Error::Malformed("the salt is empty"));
+        }
+        let iterations = parse_posit_number(iterations)
+            .ok_or(Error::Malformed("the iteration count is not a number"))?;
         if iterations < MIN_ITERATIONS {
             return Err(Error::TooFewIterations(iterations));
         }
+        if iterations > MAX_ITERATIONS {
+            return Err(Error::TooManyIterations(iterations));
+        }
 
-        let salted = match &self.salted {
-            Some((s, i, key)) if *s == salt && *i == iterations => *key,
+        let (mut salted, pending_salted) = match &self.salted {
+            Some((s, i, key)) if *s == salt && *i == iterations => (*key, None),
             _ => {
                 let key = salted_password(&self.password, &salt, iterations);
-                self.salted = Some((salt, iterations, key));
-                key
+                (key, Some((salt, iterations, key)))
             }
         };
-        let client_key = client_key(&salted);
-        let without_proof = format!("c={},r={combined}", self.binding.channel_binding());
+        let mut ckey = client_key(&salted);
+        let without_proof = format!("c={},r={combined}", binding.channel_binding());
         let auth_message = format!("{first_bare},{server_first},{without_proof}");
-        let signature = hmac(&stored_key(&client_key), auth_message.as_bytes());
-        let proof: Vec<u8> = client_key
+        let mut signature = hmac(&stored_key(&ckey), auth_message.as_bytes());
+        let mut proof: Vec<u8> = ckey
             .iter()
             .zip(signature)
             .map(|(k, s)| k ^ s)
             .collect();
+        let encoded_proof = STANDARD.encode(&proof);
+        let mut srvkey = server_key(&salted);
+        let server_signature = hmac(&srvkey, auth_message.as_bytes());
+        ckey.zeroize();
+        signature.zeroize();
+        proof.zeroize();
+        srvkey.zeroize();
+        salted.zeroize();
         self.state = ClientState::SentFinal {
-            server_signature: hmac(&server_key(&salted), auth_message.as_bytes()),
+            server_signature,
+            pending_salted,
         };
-        Ok(format!("{without_proof},p={}", STANDARD.encode(proof)))
+        Ok(format!("{without_proof},p={encoded_proof}"))
     }
 
     /// Checks the `server-final-message`: Ok only if it carries the
     /// signature that proves the server knows the credentials.
     pub fn finish(&mut self, server_final: &[u8]) -> Result<(), Error> {
-        let ClientState::SentFinal { server_signature } =
-            std::mem::replace(&mut self.state, ClientState::Idle)
+        let mut prev_state = std::mem::replace(&mut self.state, ClientState::Idle);
+        let ClientState::SentFinal {
+            ref server_signature,
+            ref mut pending_salted,
+        } = prev_state
         else {
             return Err(Error::OutOfOrder);
         };
         let server_final = std::str::from_utf8(server_final)
             .map_err(|_| Error::Malformed("the server's final message is not UTF-8"))?;
-        match attributes(server_final).unwrap_or_default().first() {
-            Some(('e', error)) => Err(Error::Server(error.to_string())),
-            Some(('v', verifier)) => {
-                let given = STANDARD.decode(verifier).unwrap_or_default();
-                if bool::from(given.ct_eq(&server_signature)) {
-                    Ok(())
+        let Some(attrs) = attributes(server_final) else {
+            return Err(Error::InvalidServerSignature);
+        };
+        match attrs.as_slice() {
+            [('e', error), rest @ ..] => {
+                if check_extensions(rest, &['e', 'v']).is_err() {
+                    Err(Error::Malformed("malformed server-final attributes"))
                 } else {
-                    Err(Error::InvalidServerSignature)
+                    Err(Error::Server((*error).to_string()))
+                }
+            }
+            [('v', verifier), rest @ ..] => {
+                if check_extensions(rest, &['e', 'v']).is_err() {
+                    Err(Error::Malformed("malformed server-final attributes"))
+                } else {
+                    let given = STANDARD.decode(verifier).unwrap_or_default();
+                    if bool::from(given.ct_eq(server_signature)) {
+                        if let Some(cached) = pending_salted.take() {
+                            if let Some((_, _, ref mut old)) = self.salted {
+                                old.zeroize();
+                            }
+                            self.salted = Some(cached);
+                        }
+                        Ok(())
+                    } else {
+                        Err(Error::InvalidServerSignature)
+                    }
                 }
             }
             _ => Err(Error::InvalidServerSignature),
@@ -587,11 +746,19 @@ impl ClientFirst {
             _ => return Err(ServerError::InvalidEncoding),
         }
         let attributes = attributes(bare).ok_or(ServerError::InvalidEncoding)?;
-        let (name, nonce) = match attributes[..] {
+        let (name, nonce, rest) = match attributes.as_slice() {
             [('m', _), ..] => return Err(ServerError::ExtensionsNotSupported),
-            [('n', name), ('r', nonce), ..] => (name, nonce),
+            [('n', name), ('r', nonce), rest @ ..] => (name, nonce, rest),
             _ => return Err(ServerError::InvalidEncoding),
         };
+        for &(attr, _) in rest {
+            if attr == 'm' {
+                return Err(ServerError::ExtensionsNotSupported);
+            }
+            if matches!(attr, 'n' | 'r') {
+                return Err(ServerError::InvalidEncoding);
+            }
+        }
         let username = unescape_username(name)
             .and_then(|u| prepare_username(&u))
             .ok_or(ServerError::InvalidUsernameEncoding)?;
@@ -651,6 +818,9 @@ impl ClientFirst {
         nonce: &str,
         exporter: Option<&[u8; TLS_EXPORTER_LEN]>,
     ) -> Result<(String, AwaitingProof), ServerError> {
+        if !valid_nonce(nonce) {
+            return Err(ServerError::InvalidEncoding);
+        }
         let mut cbind = self.gs2_header.clone().into_bytes();
         match (self.binding(), exporter) {
             (RequestedBinding::TlsExporter, None) => {
@@ -668,8 +838,10 @@ impl ClientFirst {
             STANDARD.encode(&credentials.salt),
             credentials.iterations
         );
+        let channel_binding = STANDARD.encode(&cbind);
+        cbind.zeroize();
         let awaiting = AwaitingProof {
-            channel_binding: STANDARD.encode(cbind),
+            channel_binding,
             nonce: combined,
             auth_prefix: format!("{},{server_first}", self.bare),
             stored_key: credentials.stored_key,
@@ -689,6 +861,14 @@ pub struct AwaitingProof {
     server_key: Key,
 }
 
+impl Drop for AwaitingProof {
+    fn drop(&mut self) {
+        self.channel_binding.zeroize();
+        self.stored_key.zeroize();
+        self.server_key.zeroize();
+    }
+}
+
 impl fmt::Debug for AwaitingProof {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AwaitingProof").finish_non_exhaustive()
@@ -706,28 +886,44 @@ impl AwaitingProof {
             .rsplit_once(",p=")
             .ok_or(ServerError::InvalidEncoding)?;
         let attributes = attributes(without_proof).ok_or(ServerError::InvalidEncoding)?;
-        let [('c', channel_binding), ('r', nonce), ..] = attributes[..] else {
+        let [('c', channel_binding), ('r', nonce), rest @ ..] = attributes.as_slice() else {
             return Err(ServerError::InvalidEncoding);
         };
-        if channel_binding != self.channel_binding {
+        for &(attr, _) in rest {
+            if attr == 'm' {
+                return Err(ServerError::ExtensionsNotSupported);
+            }
+            if matches!(attr, 'c' | 'r' | 'p') {
+                return Err(ServerError::InvalidEncoding);
+            }
+        }
+        if !bool::from(
+            channel_binding
+                .as_bytes()
+                .ct_eq(self.channel_binding.as_bytes()),
+        ) {
             return Err(ServerError::ChannelBindingsDontMatch);
         }
-        if nonce != self.nonce {
+        if *nonce != self.nonce {
             return Err(ServerError::OtherError);
         }
-        let proof: Key = STANDARD
+        let mut proof: Key = STANDARD
             .decode(proof)
             .ok()
             .and_then(|p| p.try_into().ok())
             .ok_or(ServerError::InvalidEncoding)?;
 
         let auth_message = format!("{},{without_proof}", self.auth_prefix);
-        let signature = hmac(&self.stored_key, auth_message.as_bytes());
+        let mut signature = hmac(&self.stored_key, auth_message.as_bytes());
         let mut client_key = [0u8; KEY_LEN];
         for (key, (p, s)) in client_key.iter_mut().zip(proof.iter().zip(signature)) {
             *key = p ^ s;
         }
-        if !bool::from(stored_key(&client_key).ct_eq(&self.stored_key)) {
+        let valid = bool::from(stored_key(&client_key).ct_eq(&self.stored_key));
+        proof.zeroize();
+        signature.zeroize();
+        client_key.zeroize();
+        if !valid {
             return Err(ServerError::InvalidProof);
         }
         let server_signature = hmac(&self.server_key, auth_message.as_bytes());
@@ -887,6 +1083,9 @@ mod tests {
         let mut client = ScramClient::new("user", "pencil");
         client.start_with_nonce(CLIENT_NONCE).unwrap();
         client.respond(SERVER_FIRST.as_bytes()).unwrap();
+        // Not cached until the server proves it knows the credentials
+        assert!(client.salted.is_none());
+        client.finish(SERVER_FINAL.as_bytes()).unwrap();
         let cached = client.salted.clone().unwrap();
         // Another password would give another proof, unless the cache is used
         client.password = "other".into();
@@ -896,6 +1095,86 @@ mod tests {
             CLIENT_FINAL
         );
         assert_eq!(client.salted.clone().unwrap(), cached);
+    }
+
+    #[test]
+    fn scram_rejects_excessive_iterations_abnf_violations_and_trailing_errors() {
+        let respond = |server_first: &str| {
+            let mut client = ScramClient::new("user", "pencil");
+            client.start_with_nonce(CLIENT_NONCE).unwrap();
+            client.respond(server_first.as_bytes())
+        };
+        assert_eq!(
+            respond(&format!(
+                "r=rOprNGfwEbeRWgbNEkqOx,s=W22ZaJ0SNY7soEsUEjb6gQ==,i={}",
+                MAX_ITERATIONS + 1
+            ))
+            .unwrap_err(),
+            Error::TooManyIterations(MAX_ITERATIONS + 1)
+        );
+        for bad in [
+            "r=rOprNGfwEbeRWgbNEkqOx,s=,i=4096",
+            "r=rOprNGfwEbeRWgbNEkqOx,s=c2FsdA==,i=+4096",
+            "r=rOprNGfwEbeRWgbNEkqOx,s=c2FsdA==,i=04096",
+            "r=rOprNGfwEbeRWgbNEkqOx,s=c2FsdA==,i=4096,m=ext",
+        ] {
+            assert!(matches!(respond(bad), Err(Error::Malformed(_))), "{bad}");
+        }
+
+        // Trailing e= or m= in server-final is refused
+        for bad_final in [
+            format!("{SERVER_FINAL},e=other-error"),
+            format!("{SERVER_FINAL},m=ext"),
+        ] {
+            let mut client = ScramClient::new("user", "pencil");
+            client.start_with_nonce(CLIENT_NONCE).unwrap();
+            client.respond(SERVER_FIRST.as_bytes()).unwrap();
+            assert!(
+                matches!(client.finish(bad_final.as_bytes()), Err(Error::Malformed(_))),
+                "{bad_final}"
+            );
+        }
+
+        // ClientBinding::SupportedButUnused produces y,, and triggers downgrade detection
+        let mut client = ScramClient::new("user", "pencil");
+        client.set_binding(ClientBinding::SupportedButUnused);
+        let first = client.start_with_nonce("clientnonce").unwrap();
+        assert!(first.starts_with("y,,n=user,"));
+        // Changing binding mid-exchange does not affect the in-flight exchange
+        client.set_binding(ClientBinding::Unsupported);
+        let parsed = ClientFirst::parse(first.as_bytes()).unwrap();
+        assert_eq!(parsed.binding(), RequestedBinding::SupportedButUnused);
+        assert_eq!(
+            parsed
+                .clone()
+                .respond_with_nonce(&rfc_credentials(), "servernonce", Some(&EXPORTER))
+                .err(),
+            Some(ServerError::ServerDoesOfferChannelBinding)
+        );
+        let (server_first, awaiting) = parsed
+            .respond_with_nonce(&rfc_credentials(), "servernonce", None)
+            .unwrap();
+        let client_final = client.respond(server_first.as_bytes()).unwrap();
+        assert!(client_final.starts_with("c=eSws,"));
+        let server_final = awaiting.verify(client_final.as_bytes()).unwrap();
+        client.finish(server_final.as_bytes()).unwrap();
+
+        // Duplicate p= in client-final and late m= in client-first are rejected
+        assert_eq!(
+            ClientFirst::parse(b"n,,n=user,r=abc,m=ext").err(),
+            Some(ServerError::ExtensionsNotSupported)
+        );
+        let first = ClientFirst::parse(CLIENT_FIRST.as_bytes()).unwrap();
+        let (_, awaiting) = first
+            .respond_with_nonce(&rfc_credentials(), SERVER_NONCE, None)
+            .unwrap();
+        let dup_p = format!(
+            "c=biws,r={CLIENT_NONCE}{SERVER_NONCE},p=AAAA,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
+        );
+        assert_eq!(
+            awaiting.verify(dup_p.as_bytes()),
+            Err(ServerError::InvalidEncoding)
+        );
     }
 
     const EXPORTER: [u8; TLS_EXPORTER_LEN] = [7; TLS_EXPORTER_LEN];
