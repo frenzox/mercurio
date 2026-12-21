@@ -34,7 +34,12 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let scheme = if options.tls.enabled { "wss" } else { "ws" };
-    let url = format!("{scheme}://{}:{}{path}", options.host, options.port);
+    let host = if options.host.contains(':') && !options.host.starts_with('[') {
+        format!("[{}]", options.host)
+    } else {
+        options.host.clone()
+    };
+    let url = format!("{scheme}://{host}:{}{path}", options.port);
     info!("Opening WebSocket {}", url);
     let mut request = url
         .as_str()
@@ -43,9 +48,11 @@ where
     request
         .headers_mut()
         .insert("Sec-WebSocket-Protocol", HeaderValue::from_static("mqtt"));
-    // A broker's message holds at most a packet or so; larger ones are
-    // refused before they are buffered whole
-    let limit = options.incoming_packet_limit() as usize;
+    // A single WebSocket binary frame may coalesce multiple MQTT packets
+    // [MQTT-6.0.0-2]; allow headroom above one packet while staying bounded.
+    let limit = (options.incoming_packet_limit() as usize)
+        .saturating_mul(2)
+        .max(64 * 1024);
     let config = WebSocketConfig::default()
         .max_message_size(Some(limit))
         .max_frame_size(Some(limit));

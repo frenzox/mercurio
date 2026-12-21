@@ -1,39 +1,52 @@
 //! Server References, which name the servers a broker sends its clients to.
 
-/// A server a Server Reference names, and its port when it gives one.
+/// A server a Server Reference names, with its optional port and WebSocket path.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Server {
     pub host: String,
     pub port: Option<u16>,
+    pub path: Option<String>,
 }
 
 /// The servers `reference` names, in order: a space-separated list of
 /// `host[:port]` entries (MQTT 5 section 4.11), IPv6 addresses in brackets.
-/// An entry may start with a scheme such as `mqtts://`; it is kept only
-/// when the scheme agrees with `tls`, so a redirection never trades TLS
-/// for plain text, nor asks for TLS settings the client doesn't have.
-/// Entries that can't be read are left out.
-pub(crate) fn servers(reference: &str, tls: bool) -> Vec<Server> {
+/// An entry may start with a scheme such as `mqtts://` or `wss://`; it is
+/// kept only when the scheme agrees with both `tls` and `websocket`, so a
+/// redirection never trades TLS for plain text or swaps raw MQTT and
+/// WebSocket transports. Entries that can't be read are left out.
+pub(crate) fn servers(reference: &str, tls: bool, websocket: bool) -> Vec<Server> {
     reference
         .split_ascii_whitespace()
-        .filter_map(|entry| server(entry, tls))
+        .filter_map(|entry| server(entry, tls, websocket))
         .collect()
 }
 
-fn server(entry: &str, tls: bool) -> Option<Server> {
-    let address = match entry.split_once("://") {
+fn server(entry: &str, tls: bool, websocket: bool) -> Option<Server> {
+    let (address, path) = match entry.split_once("://") {
         Some((scheme, rest)) => {
-            let secure = match scheme.to_ascii_lowercase().as_str() {
-                "mqtts" | "ssl" | "tls" | "wss" => true,
-                "mqtt" | "tcp" | "ws" => false,
+            let (secure, is_ws) = match scheme.to_ascii_lowercase().as_str() {
+                "mqtts" | "ssl" | "tls" => (true, false),
+                "mqtt" | "tcp" => (false, false),
+                "wss" => (true, true),
+                "ws" => (false, true),
                 _ => return None,
             };
-            if secure != tls {
+            if secure != tls || is_ws != websocket {
                 return None;
             }
-            rest.split('/').next().unwrap_or_default()
+            match rest.find('/') {
+                Some(idx) => {
+                    let path = if is_ws {
+                        Some(rest[idx..].to_string())
+                    } else {
+                        None
+                    };
+                    (&rest[..idx], path)
+                }
+                None => (rest, None),
+            }
         }
-        None => entry,
+        None => (entry, None),
     };
     let (host, port) = if let Some(rest) = address.strip_prefix('[') {
         let (host, after) = rest.split_once(']')?;
@@ -59,6 +72,7 @@ fn server(entry: &str, tls: bool) -> Option<Server> {
     Some(Server {
         host: host.to_string(),
         port,
+        path,
     })
 }
 
@@ -70,6 +84,7 @@ mod tests {
         Server {
             host: host.to_string(),
             port,
+            path: None,
         }
     }
 
@@ -78,6 +93,7 @@ mod tests {
         assert_eq!(
             servers(
                 "a.example.com:1884  b.example.com [2001:db8::1]:8883 [::1] ::2",
+                false,
                 false
             ),
             [
@@ -93,23 +109,39 @@ mod tests {
     #[test]
     fn entries_that_cannot_be_read_are_left_out() {
         assert_eq!(
-            servers("a:x :1883 [::1 b:0 c:70000 d:1883", false),
+            servers("a:x :1883 [::1 b:0 c:70000 d:1883", false, false),
             [server("d", Some(1883))]
         );
-        assert!(servers("", false).is_empty());
+        assert!(servers("", false, false).is_empty());
     }
 
     #[test]
-    fn a_scheme_must_keep_tls_as_it_is() {
+    fn a_scheme_must_keep_tls_and_transport_as_they_are() {
         let reference =
-            "mqtt://plain:1883 mqtts://secure:8883 tcp://plain2 ssl://secure2/x ftp://odd";
+            "mqtt://plain:1883 mqtts://secure:8883 tcp://plain2 ssl://secure2/x ws://wsplain:8080/mqtt wss://wssec:8443/v2 ftp://odd";
         assert_eq!(
-            servers(reference, true),
+            servers(reference, true, false),
             [server("secure", Some(8883)), server("secure2", None)]
         );
         assert_eq!(
-            servers(reference, false),
+            servers(reference, false, false),
             [server("plain", Some(1883)), server("plain2", None)]
+        );
+        assert_eq!(
+            servers(reference, true, true),
+            [Server {
+                host: "wssec".into(),
+                port: Some(8443),
+                path: Some("/v2".into()),
+            }]
+        );
+        assert_eq!(
+            servers(reference, false, true),
+            [Server {
+                host: "wsplain".into(),
+                port: Some(8080),
+                path: Some("/mqtt".into()),
+            }]
         );
     }
 }
