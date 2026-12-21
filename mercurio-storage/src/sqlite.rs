@@ -23,7 +23,7 @@ use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, Null, ToSqlOutput, V
 use rusqlite::{params, Connection, OptionalExtension, ToSql};
 
 use crate::{
-    encoding::{decode_subscriptions, encode_properties, int_to_qos, qos_to_int},
+    encoding::{decode_subscriptions, encode_properties, expiry_to_i64, int_to_qos, qos_to_int},
     BanStore, BatchStore, InflightMessage, LoadedClient, Result, RetainedMessageStore, SessionKey,
     SessionOwner, SessionState, StorageError, StoredBan, StoredClient, StoredSubscription,
     StoredWillMessage, TopicRange, Write,
@@ -789,6 +789,9 @@ fn apply_write(conn: &Connection, key: &SessionKey, write: &Write) -> rusqlite::
             )?;
         }
         Write::StoreWill(will) => {
+            let properties = encode_properties(&will.properties).map_err(|e| {
+                rusqlite::Error::ToSqlConversionFailure(Box::new(e))
+            })?;
             conn.execute(
                 "INSERT OR REPLACE INTO will_messages
                  (mount_point, client_id, topic, payload, qos, retain, delay_secs, properties)
@@ -801,7 +804,7 @@ fn apply_write(conn: &Connection, key: &SessionKey, write: &Write) -> rusqlite::
                     qos_to_int(will.qos),
                     will.retain,
                     will.delay_secs,
-                    encode_properties(&will.properties)
+                    properties
                 ],
             )?;
         }
@@ -812,6 +815,9 @@ fn apply_write(conn: &Connection, key: &SessionKey, write: &Write) -> rusqlite::
             )?;
         }
         Write::StoreInflight(message) => {
+            let properties = encode_properties(&message.properties).map_err(|e| {
+                rusqlite::Error::ToSqlConversionFailure(Box::new(e))
+            })?;
             conn.execute(
                 "INSERT OR REPLACE INTO inflight_messages
                  (mount_point, client_id, packet_id, topic, payload, qos, dup, sequence, released,
@@ -828,10 +834,10 @@ fn apply_write(conn: &Connection, key: &SessionKey, write: &Write) -> rusqlite::
                     // SQLite integers are signed; the bit pattern round-trips
                     message.sequence as i64,
                     message.released,
-                    encode_properties(&message.properties),
+                    properties,
                     Identifiers(message.subscription_identifiers.clone()),
                     message.retain,
-                    message.expires_at.map(|t| t as i64),
+                    message.expires_at.map(expiry_to_i64),
                     message.share_group
                 ],
             )?;
@@ -865,6 +871,9 @@ fn apply_write(conn: &Connection, key: &SessionKey, write: &Write) -> rusqlite::
             )?;
         }
         Write::Enqueue(sequence, message) => {
+            let properties = encode_properties(&message.properties).map_err(|e| {
+                rusqlite::Error::ToSqlConversionFailure(Box::new(e))
+            })?;
             conn.execute(
                 "INSERT OR REPLACE INTO queued_messages
                  (mount_point, client_id, sequence, topic, payload, qos, retain, properties,
@@ -878,8 +887,8 @@ fn apply_write(conn: &Connection, key: &SessionKey, write: &Write) -> rusqlite::
                     message.payload.as_deref(),
                     qos_to_int(message.qos),
                     message.retain,
-                    encode_properties(&message.properties),
-                    message.expires_at.map(|t| t as i64),
+                    properties,
+                    message.expires_at.map(expiry_to_i64),
                     Identifiers(message.subscription_identifiers.clone()),
                     message.share_group.as_deref()
                 ],
@@ -1261,8 +1270,10 @@ impl RetainedMessageStore for SqliteStore {
             match message {
                 Some(msg) => {
                     let payload = msg.payload.as_ref().map(|b| b.to_vec());
-                    let properties = encode_properties(&msg.properties);
-                    let expires_at = msg.expires_at.map(|t| t as i64);
+                    let properties = encode_properties(&msg.properties).map_err(|e| {
+                        rusqlite::Error::ToSqlConversionFailure(Box::new(e))
+                    })?;
+                    let expires_at = msg.expires_at.map(expiry_to_i64);
                     let origin = msg.origin.as_deref();
                     conn.execute(
                         "INSERT OR REPLACE INTO retained_messages
