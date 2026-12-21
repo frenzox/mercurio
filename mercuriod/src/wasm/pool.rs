@@ -108,6 +108,10 @@ impl Pool {
 
     /// A fresh copy, initialised; its registration is returned too.
     pub(crate) async fn create(&self) -> anyhow::Result<(Instance, Registration)> {
+        self.create_within(self.timeout).await
+    }
+
+    async fn create_within(&self, budget: Duration) -> anyhow::Result<(Instance, Registration)> {
         let mut store = Store::new(self.pre.engine(), (self.make)());
         store.limiter(|state| &mut state.limits);
         // Every tick yields to tokio, so a busy plugin never holds a worker
@@ -121,7 +125,7 @@ impl Pool {
             state.ticks_left -= 1;
             Ok(UpdateDeadline::Yield(1))
         });
-        self.arm(&mut store);
+        self.arm(&mut store, budget);
         // Epochs count only time spent running; a plugin waiting in a host
         // call, such as an HTTP request, needs a clock too
         let init = async {
@@ -129,16 +133,15 @@ impl Pool {
             let registration = guest.init(&mut store, &self.config).await?;
             Ok::<_, wasmtime::Error>((guest, registration))
         };
-        let (guest, registration) =
-            tokio::time::timeout(self.timeout, init)
-                .await
-                .map_err(|_| {
-                    anyhow::anyhow!(
-                        "plugin `{}`: init took longer than {:?}",
-                        self.name,
-                        self.timeout
-                    )
-                })??;
+        let (guest, registration) = tokio::time::timeout(budget, init)
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "plugin `{}`: init took longer than {:?}",
+                    self.name,
+                    self.timeout
+                )
+            })??;
         let registration =
             registration.map_err(|message| anyhow::anyhow!("plugin `{}`: {message}", self.name))?;
         let instance = Instance {
@@ -156,28 +159,50 @@ impl Pool {
 
     /// Runs `call` on an idle copy, or a new one. The copy returns to the
     /// pool only if the call finished without a trap; None, logged, if it
-    /// didn't.
+    /// didn't. A single deadline covers waiting for a copy, starting one, and
+    /// running the call.
     pub(crate) async fn call<T>(
         &self,
         hook: &str,
         call: impl FnOnce(&mut Instance) -> BoxFuture<'_, wasmtime::Result<T>>,
     ) -> Option<T> {
-        let _permit = self.permits.acquire().await.ok()?;
+        let deadline = tokio::time::Instant::now() + self.timeout;
+        let _permit = match tokio::time::timeout_at(deadline, self.permits.acquire()).await {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(_)) => return None,
+            Err(_) => {
+                self.failed(format!("Took longer than {:?} waiting for {hook}", self.timeout));
+                return None;
+            }
+        };
         let idle = self.idle.lock().unwrap().pop();
         let mut instance = match idle {
             Some(instance) => instance,
-            None => match self.create().await {
-                Ok((instance, _)) => instance,
-                Err(error) => {
-                    self.failed(format!("Couldn't start a copy for {hook}: {error:#}"));
+            None => {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    self.failed(format!("Took longer than {:?} in {hook}", self.timeout));
                     return None;
                 }
-            },
+                match self.create_within(remaining).await {
+                    Ok((instance, _)) => instance,
+                    Err(error) => {
+                        self.failed(format!("Couldn't start a copy for {hook}: {error:#}"));
+                        return None;
+                    }
+                }
+            }
         };
-        self.arm(&mut instance.store);
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            self.put(instance);
+            self.failed(format!("Took longer than {:?} in {hook}", self.timeout));
+            return None;
+        }
+        self.arm(&mut instance.store, remaining);
         // When this future is dropped mid-call the copy goes with it
         let cancelled = Cancelled { pool: self, hook };
-        let result = tokio::time::timeout(self.timeout, call(&mut instance)).await;
+        let result = tokio::time::timeout(remaining, call(&mut instance)).await;
         std::mem::forget(cancelled);
         match result {
             Ok(Ok(value)) => {
@@ -200,8 +225,8 @@ impl Pool {
         self.health.failed(error);
     }
 
-    fn arm(&self, store: &mut Store<State>) {
-        store.data_mut().ticks_left = (self.timeout.as_millis() / TICK.as_millis()) as u64;
+    fn arm(&self, store: &mut Store<State>, budget: Duration) {
+        store.data_mut().ticks_left = ((budget.as_millis() / TICK.as_millis()) as u64).max(1);
         store.set_epoch_deadline(1);
     }
 }

@@ -48,6 +48,14 @@ const INTERFACE: &str = "mercurio:plugin/guest@";
 /// bindings name.
 const VERSIONS: [&str; 2] = ["0.1", "0.2"];
 
+/// Maximum payload size accepted when a plugin replaces a message or replies
+/// to a `$CONTROL` command.
+const MAX_RETURN_BYTES: usize = 1024 * 1024;
+
+/// Maximum per-client enhanced authentication state or challenge data a plugin
+/// may ask the host to hold or send.
+const MAX_AUTH_BYTES: usize = 64 * 1024;
+
 /// How to load and confine one plugin.
 pub struct PluginSettings {
     pub name: String,
@@ -437,6 +445,15 @@ impl Plugin for WasmPlugin {
             match action {
                 Some(wit::MessageAction::Keep) => MessageAction::Continue,
                 Some(wit::MessageAction::Replace(changed)) => {
+                    if changed.payload.len() > MAX_RETURN_BYTES {
+                        tracing::warn!(
+                            plugin = %self.settings.name,
+                            "Dropped replaced message of {} bytes (limit {})",
+                            changed.payload.len(),
+                            MAX_RETURN_BYTES
+                        );
+                        return MessageAction::Drop;
+                    }
                     *message = convert::plugin_message(changed);
                     MessageAction::Continue
                 }
@@ -499,7 +516,19 @@ impl Plugin for WasmPlugin {
                 })
                 .await
                 .flatten()
-                .map(Bytes::from)
+                .and_then(|reply| {
+                    if reply.len() > MAX_RETURN_BYTES {
+                        tracing::warn!(
+                            plugin = %self.settings.name,
+                            "Dropped control reply of {} bytes (limit {})",
+                            reply.len(),
+                            MAX_RETURN_BYTES
+                        );
+                        None
+                    } else {
+                        Some(Bytes::from(reply))
+                    }
+                })
         })
     }
 }
@@ -541,6 +570,18 @@ impl AuthExchange for WasmAuth {
                 return AuthResult::failed(ReasonCode::NotAuthorized);
             };
             let (result, state) = convert::auth_result(result);
+            let oversized_state = state.as_ref().is_some_and(|s| s.len() > MAX_AUTH_BYTES);
+            let oversized_data = match &result {
+                AuthResult::Continue(data) => data.len() > MAX_AUTH_BYTES,
+                AuthResult::Success {
+                    data: Some(data), ..
+                } => data.len() > MAX_AUTH_BYTES,
+                _ => false,
+            };
+            if oversized_state || oversized_data {
+                tracing::warn!("Enhanced authentication plugin exceeded {MAX_AUTH_BYTES}-byte limit");
+                return AuthResult::failed(ReasonCode::NotAuthorized);
+            }
             self.state = state;
             result
         })
