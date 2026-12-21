@@ -36,11 +36,21 @@ pub struct Backoff {
 }
 
 impl Backoff {
-    /// Waits from `min` up to `max`, or `min` if `max` is shorter.
+    /// Waits from `min` up to `max`, or `min` if `max` is shorter. A zero
+    /// `min` is clamped to a small non-zero floor so callers cannot busy-loop.
     pub fn new(min: Duration, max: Duration) -> Self {
+        let floor = if min.is_zero() {
+            if max.is_zero() {
+                Duration::from_millis(100)
+            } else {
+                Duration::from_millis(100).min(max)
+            }
+        } else {
+            min
+        };
         Backoff {
-            min,
-            max: max.max(min),
+            min: floor,
+            max: max.max(floor),
             attempt: 0,
         }
     }
@@ -434,6 +444,7 @@ pub struct ConnectOptions {
     pub(crate) manual_acks: bool,
     pub(crate) resubscribe: bool,
     pub(crate) max_redirects: u8,
+    pub(crate) redirect_allowed_hosts: Option<Vec<String>>,
     pub(crate) receive_maximum: Option<u16>,
     pub(crate) maximum_packet_size: Option<u32>,
     pub(crate) topic_alias_maximum: u16,
@@ -472,6 +483,7 @@ impl std::fmt::Debug for ConnectOptions {
             .field("manual_acks", &self.manual_acks)
             .field("resubscribe", &self.resubscribe)
             .field("max_redirects", &self.max_redirects)
+            .field("redirect_allowed_hosts", &self.redirect_allowed_hosts)
             .field("receive_maximum", &self.receive_maximum)
             .field("maximum_packet_size", &self.maximum_packet_size)
             .field("topic_alias_maximum", &self.topic_alias_maximum)
@@ -526,12 +538,32 @@ impl ConnectOptions {
                     "WebSocket path `{path}` doesn't start with /"
                 )));
             }
+            if self.connector.is_some() {
+                return Err(ClientError::InvalidArgument(
+                    "WebSocket isn't supported with a custom connector".into(),
+                ));
+            }
             #[cfg(unix)]
             if self.unix_path.is_some() {
                 return Err(ClientError::InvalidArgument(
                     "WebSocket isn't supported over a Unix socket".into(),
                 ));
             }
+        }
+        if self.receive_maximum == Some(0) {
+            return Err(ClientError::InvalidArgument(
+                "receive_maximum must be at least 1".into(),
+            ));
+        }
+        if self.maximum_packet_size == Some(0) {
+            return Err(ClientError::InvalidArgument(
+                "maximum_packet_size must be at least 1".into(),
+            ));
+        }
+        if self.authenticator.is_some() && !self.protocol_version.supports_reason_codes() {
+            return Err(ClientError::InvalidArgument(
+                "enhanced authentication requires MQTT 5".into(),
+            ));
         }
         if let Some(client_id) = &self.client_id {
             check_length("client id", client_id)?;
@@ -581,6 +613,7 @@ impl ConnectOptions {
             manual_acks: false,
             resubscribe: false,
             max_redirects: 0,
+            redirect_allowed_hosts: None,
             receive_maximum: None,
             maximum_packet_size: None,
             topic_alias_maximum: 0,
@@ -748,15 +781,42 @@ impl ConnectOptions {
     /// Another Server or Server Moved and a Server Reference: a list of
     /// `host[:port]` entries tried in order, each with this client's TLS
     /// settings and, without a port, the current one. An entry with a
-    /// scheme that would turn TLS off, or on, is skipped. After Server
-    /// Moved the server reached replaces the host and port for the rest of
-    /// the client's life; Use Another Server only applies to that attempt,
-    /// and reconnecting later goes back to the configured broker. Off (0)
-    /// unless set, in which case redirections fail with
-    /// [`ClientError::Redirected`] or end the client. Not with a
-    /// [`connector`](Self::connector) or a Unix socket.
+    /// scheme that would turn TLS off, or on, or switch between raw MQTT and
+    /// WebSocket is skipped. After Server Moved the server reached replaces
+    /// the host and port for the rest of the client's life; Use Another
+    /// Server only applies to that attempt, and reconnecting later goes back
+    /// to the configured broker. Off (0) unless set, in which case
+    /// redirections fail with [`ClientError::Redirected`] or end the client.
+    /// Not with a [`connector`](Self::connector) or a Unix socket.
+    ///
+    /// # Security
+    ///
+    /// Following a redirect sends this client's credentials, authenticator,
+    /// and client certificate to the host the broker names. Use
+    /// [`redirect_allow_hosts`](Self::redirect_allow_hosts) when connecting to
+    /// brokers whose `Server Reference` should be restricted to known hosts.
     pub fn follow_redirects(mut self, hops: u8) -> Self {
         self.max_redirects = hops;
+        self
+    }
+
+    /// Restrict [`follow_redirects`](Self::follow_redirects) to these hosts
+    /// (case-insensitive exact host names or IP literals). Entries naming any
+    /// other host are skipped.
+    pub fn redirect_allow_hosts(
+        mut self,
+        hosts: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.redirect_allowed_hosts = Some(
+            hosts
+                .into_iter()
+                .map(|h| {
+                    h.into()
+                        .trim_matches(['[', ']'])
+                        .to_ascii_lowercase()
+                })
+                .collect(),
+        );
         self
     }
 
