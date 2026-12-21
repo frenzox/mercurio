@@ -492,12 +492,17 @@ pub trait BatchStore: Send + Sync {
         after: Option<&SessionKey>,
         limit: usize,
     ) -> Result<Vec<LoadedClient>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let mut keys = self.list_sessions().await?;
         keys.retain(|key| after.is_none_or(|after| key > after));
         keys.sort_unstable();
-        keys.truncate(limit);
-        let mut clients = Vec::with_capacity(keys.len());
+        let mut clients = Vec::with_capacity(limit.min(keys.len()));
         for key in keys {
+            if clients.len() == limit {
+                break;
+            }
             let stored = match self.load_client(&key).await {
                 Ok(Some(stored)) => Ok(stored),
                 // Deleted since it was listed

@@ -36,6 +36,9 @@ use crate::{
 #[derive(Clone)]
 pub struct SqliteStore {
     conn: Arc<Mutex<Connection>>,
+    /// Serializes async callers before entering `spawn_blocking` so bursts
+    /// cannot pile up threads waiting on `conn`.
+    gate: Arc<tokio::sync::Semaphore>,
     /// Holds the lock file of a database on disk while any clone lives
     _lock: Option<Arc<File>>,
 }
@@ -66,10 +69,11 @@ impl SqliteStore {
 
     fn open(conn: rusqlite::Result<Connection>, lock: Option<Arc<File>>) -> Result<Self> {
         let mut conn = conn.map_err(StorageError::database)?;
-        configure(&conn).map_err(StorageError::database)?;
+        configure(&conn, lock.is_some()).map_err(StorageError::database)?;
         migrate(&mut conn)?;
         Ok(SqliteStore {
             conn: Arc::new(Mutex::new(conn)),
+            gate: Arc::new(tokio::sync::Semaphore::new(1)),
             _lock: lock,
         })
     }
@@ -77,15 +81,20 @@ impl SqliteStore {
     /// Execute a blocking operation on the tokio runtime.
     async fn blocking<F, T>(&self, f: F) -> Result<T>
     where
-        F: FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
+        F: FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static,
         T: Send + 'static,
     {
+        let _permit = self
+            .gate
+            .acquire()
+            .await
+            .map_err(|e| StorageError::OperationFailed(e.to_string()))?;
         let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
-            let conn = conn
+            let mut conn = conn
                 .lock()
                 .map_err(|e| StorageError::OperationFailed(e.to_string()))?;
-            f(&conn).map_err(StorageError::database)
+            f(&mut conn).map_err(StorageError::database)
         })
         .await
         .map_err(|e| StorageError::OperationFailed(e.to_string()))?
@@ -255,16 +264,16 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(StorageError::database)?;
-    let pending = usize::try_from(version)
-        .ok()
-        .and_then(|version| MIGRATIONS.get(version..).map(|m| (version, m)));
-    let Some((version, pending)) = pending else {
+    let version_usize = usize::try_from(version)
+        .map_err(|_| StorageError::OperationFailed(format!("invalid schema version {version}")))?;
+    let Some(pending) = MIGRATIONS.get(version_usize..) else {
         return Err(StorageError::OperationFailed(format!(
             "the database has schema version {version}, newer than this broker's {}; \
              it was written by a newer version of the broker",
             MIGRATIONS.len()
         )));
     };
+    let version = version_usize;
     for (index, migration) in pending.iter().enumerate() {
         let applied = (|| {
             let tx = conn.transaction()?;
@@ -280,10 +289,20 @@ fn migrate(conn: &mut Connection) -> Result<()> {
 /// WAL lets readers, such as an operator's `sqlite3` shell, work alongside
 /// the broker's writes. With WAL, NORMAL keeps the database consistent
 /// across a power loss and may lose only the last commits.
-fn configure(conn: &Connection) -> rusqlite::Result<()> {
+fn configure(conn: &Connection, on_disk: bool) -> rusqlite::Result<()> {
     conn.busy_timeout(Duration::from_secs(5))?;
     // In-memory databases report "memory" and stay that way
-    conn.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(()))?;
+    conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| {
+        if on_disk {
+            let mode: String = row.get(0)?;
+            if !mode.eq_ignore_ascii_case("wal") {
+                tracing::warn!(
+                    "SQLite could not enable WAL mode (using `{mode}`); concurrent readers may contend with writes"
+                );
+            }
+        }
+        Ok(())
+    })?;
     conn.pragma_update(None, "synchronous", "NORMAL")
 }
 
@@ -645,24 +664,47 @@ fn inflight_from_row(row: &rusqlite::Row) -> rusqlite::Result<InflightMessage> {
 }
 
 /// The retained lookup of `retained_page`: `?1` now, `?2` the topic or the
-/// range's start, `?3` the topic to read after, `?4` the limit and `?5` the
-/// range's end, if `bounded`.
-fn retained_sql(exact: bool, bounded: bool) -> String {
-    let mut sql = String::from(
-        "SELECT topic, payload, qos, dup, properties, expires_at,
-                origin_client_id, origin_username
-         FROM retained_messages
-         WHERE (expires_at IS NULL OR expires_at > ?1)",
-    );
-    sql.push_str(match exact {
-        true => " AND topic = ?2 AND (?3 IS NULL OR topic > ?3)",
-        false => " AND topic >= ?2 AND (?3 IS NULL OR topic > ?3)",
-    });
-    if bounded {
-        sql.push_str(" AND topic < ?5");
+/// range's start/cursor, `?3` the limit, and `?4` the range's end if
+/// `bounded`. Splits `>=` vs `>` so SQLite seeks directly via the primary key
+/// index on every page.
+fn retained_sql(exact: bool, inclusive: bool, bounded: bool) -> &'static str {
+    match (exact, inclusive, bounded) {
+        (true, _, _) => {
+            "SELECT topic, payload, qos, dup, properties, expires_at,
+                    origin_client_id, origin_username
+             FROM retained_messages
+             WHERE (expires_at IS NULL OR expires_at > ?1) AND topic = ?2
+             ORDER BY topic LIMIT ?3"
+        }
+        (false, true, false) => {
+            "SELECT topic, payload, qos, dup, properties, expires_at,
+                    origin_client_id, origin_username
+             FROM retained_messages
+             WHERE (expires_at IS NULL OR expires_at > ?1) AND topic >= ?2
+             ORDER BY topic LIMIT ?3"
+        }
+        (false, false, false) => {
+            "SELECT topic, payload, qos, dup, properties, expires_at,
+                    origin_client_id, origin_username
+             FROM retained_messages
+             WHERE (expires_at IS NULL OR expires_at > ?1) AND topic > ?2
+             ORDER BY topic LIMIT ?3"
+        }
+        (false, true, true) => {
+            "SELECT topic, payload, qos, dup, properties, expires_at,
+                    origin_client_id, origin_username
+             FROM retained_messages
+             WHERE (expires_at IS NULL OR expires_at > ?1) AND topic >= ?2 AND topic < ?4
+             ORDER BY topic LIMIT ?3"
+        }
+        (false, false, true) => {
+            "SELECT topic, payload, qos, dup, properties, expires_at,
+                    origin_client_id, origin_username
+             FROM retained_messages
+             WHERE (expires_at IS NULL OR expires_at > ?1) AND topic > ?2 AND topic < ?4
+             ORDER BY topic LIMIT ?3"
+        }
     }
-    sql.push_str(" ORDER BY topic LIMIT ?4");
-    sql
 }
 
 /// Up to `limit` live retained messages matching `filter`, after `after`,
@@ -675,22 +717,34 @@ fn retained_page(
     after: Option<String>,
     limit: usize,
 ) -> rusqlite::Result<Vec<Message>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
     let (start, end) = match TopicRange::of(filter) {
-        TopicRange::Exact(topic) => (topic, None),
+        TopicRange::Exact(topic) => {
+            if after.as_deref().is_some_and(|after| after >= topic.as_str()) {
+                return Ok(Vec::new());
+            }
+            (topic, None)
+        }
         TopicRange::From { start, end } => (start, end),
     };
     let exact = !filter.contains(['+', '#']);
-    let mut stmt = conn.prepare_cached(&retained_sql(exact, end.is_some()))?;
+    let (mut from, mut inclusive) = match after {
+        Some(after) if !exact && after.as_str() >= start.as_str() => (after, false),
+        _ => (start, true),
+    };
     let chunk = limit.max(256);
+    let chunk_i64 = i64::try_from(chunk).unwrap_or(i64::MAX);
     let now = unix_millis() as i64;
-    let mut cursor = after;
     let mut messages = Vec::new();
     loop {
+        let mut stmt = conn.prepare_cached(retained_sql(exact, inclusive, end.is_some()))?;
         let mut read = 0;
         let mut last = None;
         let mut rows = match &end {
-            Some(end) => stmt.query(params![now, start, cursor, chunk as i64, end])?,
-            None => stmt.query(params![now, start, cursor, chunk as i64])?,
+            Some(end) => stmt.query(params![now, from, chunk_i64, end])?,
+            None => stmt.query(params![now, from, chunk_i64])?,
         };
         while let Some(row) = rows.next()? {
             read += 1;
@@ -725,11 +779,16 @@ fn retained_page(
                 return Ok(messages);
             }
         }
-        if read < chunk {
+        if exact || read < chunk {
             return Ok(messages);
         }
         drop(rows);
-        cursor = last;
+        if let Some(topic) = last {
+            from = topic;
+            inclusive = false;
+        } else {
+            return Ok(messages);
+        }
     }
 }
 
@@ -941,8 +1000,9 @@ impl BatchStore for SqliteStore {
         let key = key.clone();
         let writes = writes.to_vec();
         self.blocking(move |conn| {
-            // Rolls back on drop, also when COMMIT itself fails
-            let tx = conn.unchecked_transaction()?;
+            // Immediate avoids SHARED -> RESERVED lock-upgrade SQLITE_BUSY
+            // bypassing busy_timeout; rolls back on drop if COMMIT fails.
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             for write in &writes {
                 apply_write(&tx, &key, write)?;
             }
@@ -1082,14 +1142,16 @@ fn gather<T>(
     mut put: impl FnMut(&mut StoredClient, T),
 ) -> Result<()> {
     let mut stmt = conn.prepare_cached(sql).map_err(StorageError::database)?;
-    let mut rows = stmt
-        .query(params![
-            after.as_ref().map(SessionKey::stored_mount_point),
-            after.as_ref().map(|key| &key.client_id),
+    let mut rows = match after {
+        Some(after) => stmt.query(params![
+            after.stored_mount_point(),
+            after.client_id,
             last.stored_mount_point(),
             last.client_id
-        ])
-        .map_err(StorageError::database)?;
+        ]),
+        None => stmt.query(params![last.stored_mount_point(), last.client_id]),
+    }
+    .map_err(StorageError::database)?;
     while let Some(row) = rows.next().map_err(StorageError::database)? {
         let key = key_from_row(row).map_err(StorageError::database)?;
         // Rows of a client without a session are left out
@@ -1107,30 +1169,39 @@ fn gather<T>(
     Ok(())
 }
 
-/// Rows after the key `?1`, `?2`, if given; SQLite compares row values in
-/// the order of the primary key, so the lookup reads it in that order.
-const AFTER: &str = "(?1 IS NULL OR (mount_point, client_id) > (?1, ?2))";
-
 fn load_clients(
     conn: &Connection,
     after: Option<SessionKey>,
     limit: usize,
 ) -> Result<Vec<LoadedClient>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
     let mut clients = Gathered::new();
     {
         let mut stmt = conn
-            .prepare_cached(&format!(
-                "SELECT {SESSION_COLUMNS}, mount_point, client_id FROM sessions
-                 WHERE {AFTER} ORDER BY mount_point, client_id LIMIT ?3"
-            ))
+            .prepare_cached(&match after {
+                Some(_) => format!(
+                    "SELECT {SESSION_COLUMNS}, mount_point, client_id FROM sessions
+                     WHERE (mount_point, client_id) > (?1, ?2)
+                     ORDER BY mount_point, client_id LIMIT ?3"
+                ),
+                None => format!(
+                    "SELECT {SESSION_COLUMNS}, mount_point, client_id FROM sessions
+                     ORDER BY mount_point, client_id LIMIT ?1"
+                ),
+            })
             .map_err(StorageError::database)?;
-        let mut rows = stmt
-            .query(params![
-                after.as_ref().map(SessionKey::stored_mount_point),
-                after.as_ref().map(|key| &key.client_id),
-                limit as i64
-            ])
-            .map_err(StorageError::database)?;
+        let mut rows = match &after {
+            Some(after) => stmt.query(params![
+                after.stored_mount_point(),
+                after.client_id,
+                limit_i64
+            ]),
+            None => stmt.query(params![limit_i64]),
+        }
+        .map_err(StorageError::database)?;
         while let Some(row) = rows.next().map_err(StorageError::database)? {
             let key = key_from_row(row).map_err(StorageError::database)?;
             let stored = match session_from_row(row, &key).map_err(StorageError::database) {
@@ -1151,10 +1222,16 @@ fn load_clients(
         return Ok(Vec::new());
     };
     let range = (&after, &last);
-    let within = format!(
-        "WHERE {AFTER} AND (mount_point, client_id) <= (?3, ?4)
-         ORDER BY mount_point, client_id"
-    );
+    let within = match after {
+        Some(_) => {
+            "WHERE (mount_point, client_id) > (?1, ?2) AND (mount_point, client_id) <= (?3, ?4)
+             ORDER BY mount_point, client_id"
+        }
+        None => {
+            "WHERE (mount_point, client_id) <= (?1, ?2)
+             ORDER BY mount_point, client_id"
+        }
+    };
     let key = "mount_point, client_id";
     gather(
         conn,
@@ -1262,44 +1339,41 @@ impl RetainedMessageStore for SqliteStore {
     async fn store_retained(&self, topic: &str, message: Option<Message>) -> Result<bool> {
         let topic = topic.to_string();
 
-        self.blocking(move |conn| {
-            // The one connection is held, so nothing changes in between
-            let existed = conn
-                .prepare_cached("SELECT 1 FROM retained_messages WHERE topic = ?1")?
-                .exists(params![topic])?;
-            match message {
-                Some(msg) => {
-                    let payload = msg.payload.as_ref().map(|b| b.to_vec());
-                    let properties = encode_properties(&msg.properties).map_err(|e| {
-                        rusqlite::Error::ToSqlConversionFailure(Box::new(e))
-                    })?;
-                    let expires_at = msg.expires_at.map(expiry_to_i64);
-                    let origin = msg.origin.as_deref();
-                    conn.execute(
-                        "INSERT OR REPLACE INTO retained_messages
-                         (topic, payload, qos, dup, properties, expires_at,
-                          origin_client_id, origin_username)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                        params![
-                            topic,
-                            payload,
-                            qos_to_int(msg.qos),
-                            msg.dup,
-                            properties,
-                            expires_at,
-                            origin.map(|o| &o.client_id),
-                            origin.and_then(|o| o.username.as_ref()),
-                        ],
-                    )?;
-                }
-                None => {
-                    conn.execute(
-                        "DELETE FROM retained_messages WHERE topic = ?1",
-                        params![topic],
-                    )?;
-                }
+        self.blocking(move |conn| match message {
+            Some(msg) => {
+                // The one connection is held, so nothing changes in between
+                let existed = conn
+                    .prepare_cached("SELECT 1 FROM retained_messages WHERE topic = ?1")?
+                    .exists(params![topic])?;
+                let payload = msg.payload.as_ref().map(|b| b.to_vec());
+                let properties = encode_properties(&msg.properties)
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+                let expires_at = msg.expires_at.map(expiry_to_i64);
+                let origin = msg.origin.as_deref();
+                conn.prepare_cached(
+                    "INSERT OR REPLACE INTO retained_messages
+                     (topic, payload, qos, dup, properties, expires_at,
+                      origin_client_id, origin_username)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                )?
+                .execute(params![
+                    topic,
+                    payload,
+                    qos_to_int(msg.qos),
+                    msg.dup,
+                    properties,
+                    expires_at,
+                    origin.map(|o| &o.client_id),
+                    origin.and_then(|o| o.username.as_ref()),
+                ])?;
+                Ok(existed)
             }
-            Ok(existed)
+            None => {
+                let removed = conn
+                    .prepare_cached("DELETE FROM retained_messages WHERE topic = ?1")?
+                    .execute(params![topic])?;
+                Ok(removed > 0)
+            }
         })
         .await
     }
@@ -1616,18 +1690,31 @@ mod tests {
     async fn test_retained_lookups_use_the_indexes() {
         let store = SqliteStore::in_memory().unwrap();
         let conn = store.conn.lock().unwrap();
-        for (exact, bounded) in [(true, false), (false, true), (false, false)] {
-            let plan = plan(&conn, &retained_sql(exact, bounded));
+        for (exact, inclusive, bounded) in [
+            (true, true, false),
+            (false, true, true),
+            (false, false, true),
+            (false, true, false),
+            (false, false, false),
+        ] {
+            let plan = plan(&conn, retained_sql(exact, inclusive, bounded));
             assert!(
                 plan.contains("USING INDEX sqlite_autoindex_retained_messages_1"),
                 "{plan}"
             );
             assert!(!plan.contains("TEMP B-TREE"), "{plan}");
         }
-        let exact = plan(&conn, &retained_sql(true, false));
+        let exact = plan(&conn, retained_sql(true, true, false));
         assert!(exact.contains("(topic=?)"), "{exact}");
-        let bounded = plan(&conn, &retained_sql(false, true));
+        let bounded = plan(&conn, retained_sql(false, false, true));
         assert!(bounded.contains("(topic>? AND topic<?)"), "{bounded}");
+        let paged_sessions = plan(
+            &conn,
+            "SELECT mount_point, client_id FROM sessions
+             WHERE (mount_point, client_id) > (?1, ?2)
+             ORDER BY mount_point, client_id LIMIT ?3",
+        );
+        assert!(paged_sessions.contains("SEARCH sessions"), "{paged_sessions}");
         let removal = plan(&conn, "DELETE FROM retained_messages WHERE expires_at <= 5");
         assert!(
             removal.contains("retained_messages_expires_at"),
