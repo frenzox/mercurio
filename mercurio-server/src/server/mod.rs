@@ -2,18 +2,18 @@
 //! configuration and limits, and in-process connections.
 
 use std::{
-    future::{poll_fn, Future},
+    future::{Future, poll_fn},
     net::SocketAddr,
     pin::Pin,
     sync::{
-        atomic::{AtomicUsize, Ordering},
         Arc,
+        atomic::{AtomicUsize, Ordering},
     },
     task::Poll,
 };
 
-use crate::error::{ConfigError, Error, Result, ServerError};
 use crate::CONNECTIONS;
+use crate::error::{ConfigError, Error, Result, ServerError};
 use futures_util::FutureExt;
 
 #[cfg(unix)]
@@ -21,7 +21,7 @@ use tokio::net::UnixStream;
 use tokio::{
     io::{AsyncRead, AsyncWrite, DuplexStream},
     net::TcpStream,
-    sync::{broadcast, mpsc, OwnedSemaphorePermit, Semaphore},
+    sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc},
     time::{self, Duration, Instant},
 };
 use tracing::{debug, error, info, warn};
@@ -35,6 +35,7 @@ use mercurio_core::{
     topic::validate_publish_topic,
 };
 use mercurio_packets::{
+    ControlPacket,
     auth::{AuthPacket, AuthProperties},
     connack::{ConnAckFlags, ConnAckPacket, ConnAckProperties},
     connect::ConnectPacket,
@@ -45,9 +46,8 @@ use mercurio_packets::{
     publish::PublishPacket,
     pubrec::PubRecPacket,
     pubrel::PubRelPacket,
-    ControlPacket,
 };
-use mercurio_storage::{memory::MemoryStore, MqttStore, SessionKey, SessionOwner, Write};
+use mercurio_storage::{MqttStore, SessionKey, SessionOwner, Write, memory::MemoryStore};
 
 use crate::{
     acl::Access,
@@ -57,18 +57,18 @@ use crate::{
     connection::Connection,
     http,
     plugin::{
-        guarded, AuthResult, Chain, ClientInfo, ConnectionInfo, Credentials, Decision, Event,
-        Plugin,
+        AuthResult, Chain, ClientInfo, ConnectionInfo, Credentials, Decision, Event, Plugin,
+        guarded,
     },
     proxy,
     session::{
-        cap_expiry_interval, cap_session_expiry, effective_keepalive, Handled, Outgoing, Session,
-        WillMessage,
+        Handled, Outgoing, Session, WillMessage, cap_expiry_interval, cap_session_expiry,
+        effective_keepalive,
     },
-    session_manager::{session_expiry, Close, ConnectionLease, SessionManager, StartError},
+    session_manager::{Close, ConnectionLease, SessionManager, StartError, session_expiry},
     shutdown::{Shutdown, Tasks},
     sys::{self, ConnectedGuard, DropCause, Stats},
-    tls::{certificate_name, Tls},
+    tls::{Tls, certificate_name},
     websocket,
 };
 
@@ -76,18 +76,18 @@ mod address;
 mod config;
 mod pacing;
 
-pub(crate) use address::address_key;
 pub use address::AddressRange;
+pub(crate) use address::address_key;
 use address::{AddressSlot, AddressSlots};
 use pacing::{Bucket, Pacing};
 
 #[cfg(unix)]
 pub use config::PeerFilter;
 pub use config::{
-    AuthConfig, ConnectPolicy, Limits, ListenerConfig, LocalConnector, LocalListener,
-    LoginFailures, Overflow, QueueLimits, Rate, Redirect, ServerConfig, ShareRedelivery,
-    ShareStrategy, Socket, Transport, DEFAULT_MAX_CONNECT_PACKET_SIZE, DEFAULT_MAX_INFLIGHT,
-    DEFAULT_MAX_PACKET_SIZE, DEFAULT_MAX_SUBSCRIPTIONS, DEFAULT_MAX_TOPIC_FILTER_LENGTH,
+    AuthConfig, ConnectPolicy, DEFAULT_MAX_CONNECT_PACKET_SIZE, DEFAULT_MAX_INFLIGHT,
+    DEFAULT_MAX_PACKET_SIZE, DEFAULT_MAX_SUBSCRIPTIONS, DEFAULT_MAX_TOPIC_FILTER_LENGTH, Limits,
+    ListenerConfig, LocalConnector, LocalListener, LoginFailures, Overflow, QueueLimits, Rate,
+    Redirect, ServerConfig, ShareRedelivery, ShareStrategy, Socket, Transport,
 };
 
 /// A connection waiting to be served, with the index of its endpoint.
@@ -362,20 +362,10 @@ impl<St: MqttStore + 'static> HandlerParts<St> {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let transport = settings.transport;
-        let proxied = settings.proxy_protocol;
-        let Some((parts, stream, peer_addr)) =
-            Box::pin(self.handshake(socket, settings, peer_addr)).await
+        let Some((parts, stream, peer_addr, _address_slot)) =
+            Box::pin(self.handshake(socket, settings, peer_addr, address_slot)).await
         else {
             return;
-        };
-        let _address_slot = match (proxied, parts.limits.max_connections_per_ip, peer_addr) {
-            (true, Some(max), Some(peer)) => match parts.address_slots.acquire(peer.ip(), max) {
-                Some(slot) => Some(slot),
-                None => {
-                    return warn!("{} holds the most connections allowed, closing", peer.ip());
-                }
-            },
-            _ => address_slot,
         };
         match stream {
             Secured::Plain(stream) => Box::pin(parts.serve(stream, transport, peer_addr)).await,
@@ -384,13 +374,16 @@ impl<St: MqttStore + 'static> HandlerParts<St> {
     }
 
     /// Reads the PROXY header and completes the TLS handshake the listener
-    /// asks for. None if they failed, which is logged.
+    /// asks for. Acquires the per-IP address slot right after the PROXY header
+    /// (before the TLS handshake) so a proxied address cannot hold unlimited
+    /// half-open TLS handshakes.
     async fn handshake<S>(
         mut self: Box<Self>,
         mut socket: S,
         settings: EndpointSettings,
         mut peer_addr: Option<SocketAddr>,
-    ) -> Option<(Self, Secured<S>, Option<SocketAddr>)>
+        mut address_slot: Option<AddressSlot>,
+    ) -> Option<(Self, Secured<S>, Option<SocketAddr>, Option<AddressSlot>)>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -415,6 +408,16 @@ impl<St: MqttStore + 'static> HandlerParts<St> {
                         warn!("{} is banned, closing", peer.ip());
                         return None;
                     }
+                    if let (Some(max), Some(peer)) = (self.limits.max_connections_per_ip, peer_addr)
+                    {
+                        match self.address_slots.acquire(peer.ip(), max) {
+                            Some(slot) => address_slot = Some(slot),
+                            None => {
+                                warn!("{} holds the most connections allowed, closing", peer.ip());
+                                return None;
+                            }
+                        }
+                    }
                 }
                 Ok(Err(e)) => {
                     warn!(target: CONNECTIONS, "Bad PROXY header from {:?}: {}", peer_addr, e);
@@ -437,7 +440,7 @@ impl<St: MqttStore + 'static> HandlerParts<St> {
             self.chain = chain;
         }
         let Some(tls) = settings.tls else {
-            return Some((*self, Secured::Plain(socket), peer_addr));
+            return Some((*self, Secured::Plain(socket), peer_addr, address_slot));
         };
         let accept = tls.acceptor().accept(socket);
         match connect_step(&mut self.shutdown, self.connect_deadline, accept).await? {
@@ -454,7 +457,8 @@ impl<St: MqttStore + 'static> HandlerParts<St> {
                     if self.cert_identity.is_none() {
                         warn!(
                             target: CONNECTIONS,
-                            "No Common Name in the certificate of {:?}", peer_addr
+                            "No usable certificate identity ({part:?}) in the certificate of {:?}",
+                            peer_addr
                         );
                         return None;
                     }
@@ -470,7 +474,12 @@ impl<St: MqttStore + 'static> HandlerParts<St> {
                         .ok();
                 }
                 self.tls = true;
-                Some((*self, Secured::Tls(Box::new(tls_stream)), peer_addr))
+                Some((
+                    *self,
+                    Secured::Tls(Box::new(tls_stream)),
+                    peer_addr,
+                    address_slot,
+                ))
             }
             Ok(Err(e)) => {
                 debug!(target: CONNECTIONS, "TLS handshake failed for {:?}: {}", peer_addr, e);
@@ -725,6 +734,15 @@ fn describe(packet: &ControlPacket) -> String {
     }
 }
 
+async fn login_permit() -> Option<tokio::sync::SemaphorePermit<'static>> {
+    static CHECKS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    let checks = CHECKS.get_or_init(|| {
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+        Arc::new(tokio::sync::Semaphore::new(cores))
+    });
+    checks.acquire().await.ok()
+}
+
 /// Checks credentials, at most one login per core at a time, so a flood of
 /// logins queues instead of starving the broker of CPU for password hashes.
 /// Run as a `connect_step`, so a login still queued when the client's time
@@ -734,12 +752,7 @@ async fn validate_credentials(
     client: &ClientInfo,
     credentials: &Credentials<'_>,
 ) -> Decision {
-    static CHECKS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
-    let checks = CHECKS.get_or_init(|| {
-        let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-        Arc::new(tokio::sync::Semaphore::new(cores))
-    });
-    let Ok(_permit) = checks.acquire().await else {
+    let Some(_permit) = login_permit().await else {
         return Decision::Deny;
     };
     chain.authenticate(client, credentials).await
@@ -1230,6 +1243,16 @@ impl<St: MqttStore + 'static> Listener<St> {
             // address gets nothing from the broker. Behind a proxy the
             // client's address comes with the PROXY header.
             let proxied = endpoint.is_some_and(|i| self.endpoints[i].settings.proxy_protocol);
+            if let Some(i) = endpoint.filter(|_| proxied) {
+                let proxy_from = &self.endpoints[i].settings.proxy_from;
+                let allowed_proxy = proxy_from.is_empty()
+                    || peer_addr
+                        .is_some_and(|peer| proxy_from.iter().any(|r| r.contains(peer.ip())));
+                if !allowed_proxy {
+                    warn!(target: CONNECTIONS, "{:?} may not send a PROXY header, closing", peer_addr);
+                    continue;
+                }
+            }
             if let Some(peer) = peer_addr.filter(|_| !proxied) {
                 if self.bans.refuses_address(peer.ip()) {
                     warn!("{} is banned, closing", peer.ip());
@@ -2060,7 +2083,13 @@ where
             .as_ref()
             .and_then(|p| p.authentication_data.as_ref())
             .map(|d| &d.value);
-        let mut result = self.chain.step(&mut exchange, initial_data).await;
+        let mut result = connect_step(&mut self.shutdown, self.connect_deadline, async {
+            let _permit = login_permit().await;
+            self.chain.step(&mut exchange, initial_data).await
+        })
+        .await
+        .ok_or(ReasonCode::ServerShuttingDown)?
+        .map_err(|_| ReasonCode::MaximumConnectTime)?;
 
         loop {
             let challenge = match result {
@@ -2138,7 +2167,13 @@ where
             }
 
             let data = auth.properties.auth_data.map(|d| d.value);
-            result = self.chain.step(&mut exchange, data.as_ref()).await;
+            result = connect_step(&mut self.shutdown, self.connect_deadline, async {
+                let _permit = login_permit().await;
+                self.chain.step(&mut exchange, data.as_ref()).await
+            })
+            .await
+            .ok_or(ReasonCode::ServerShuttingDown)?
+            .map_err(|_| ReasonCode::MaximumConnectTime)?;
         }
     }
 
