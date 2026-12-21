@@ -1,7 +1,7 @@
 //! Column encodings shared by the SQL backends.
 
 use bytes::BytesMut;
-use mercurio_core::{codec::Encoder, error::EncodeError, message::MessageProperties, qos::QoS};
+use mercurio_core::{codec::Encoder, message::MessageProperties, qos::QoS};
 
 use crate::{Result, StorageError, StoredSubscription};
 
@@ -26,45 +26,22 @@ pub(crate) fn int_to_qos(val: i32) -> Result<QoS> {
     }
 }
 
-/// A message's properties as a column value. Properties MQTT can't carry
-/// fail the statement, like any other value the database refuses.
-#[derive(Debug)]
-pub(crate) struct EncodedProperties(std::result::Result<Vec<u8>, EncodeError>);
-
-pub(crate) fn encode_properties(properties: &MessageProperties) -> EncodedProperties {
+/// Encodes `properties` eagerly into wire bytes before any SQL transaction
+/// begins, so invalid MQTT 5 properties fail cleanly without partially
+/// executing pipelined batches.
+pub(crate) fn encode_properties(properties: &MessageProperties) -> Result<Vec<u8>> {
     let mut buffer = BytesMut::new();
-    EncodedProperties(properties.encode(&mut buffer).map(|()| buffer.to_vec()))
+    properties
+        .encode(&mut buffer)
+        .map(|()| buffer.to_vec())
+        .map_err(|e| StorageError::SerializationError(e.to_string()))
 }
 
-#[cfg(feature = "sqlite")]
-impl rusqlite::ToSql for EncodedProperties {
-    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
-        match &self.0 {
-            Ok(bytes) => bytes.to_sql(),
-            Err(e) => Err(rusqlite::Error::ToSqlConversionFailure(Box::new(*e))),
-        }
-    }
-}
-
-#[cfg(feature = "postgres")]
-impl tokio_postgres::types::ToSql for EncodedProperties {
-    fn to_sql(
-        &self,
-        ty: &tokio_postgres::types::Type,
-        out: &mut BytesMut,
-    ) -> std::result::Result<tokio_postgres::types::IsNull, Box<dyn std::error::Error + Sync + Send>>
-    {
-        match &self.0 {
-            Ok(bytes) => bytes.to_sql(ty, out),
-            Err(e) => Err(Box::new(*e)),
-        }
-    }
-
-    fn accepts(ty: &tokio_postgres::types::Type) -> bool {
-        <Vec<u8> as tokio_postgres::types::ToSql>::accepts(ty)
-    }
-
-    tokio_postgres::types::to_sql_checked!();
+/// Converts a `u64` expiration timestamp to a PostgreSQL/SQLite `i64`
+/// without wrapping values above `i64::MAX` negative (which would make them
+/// appear immediately expired).
+pub(crate) fn expiry_to_i64(expires_at: u64) -> i64 {
+    i64::try_from(expires_at).unwrap_or(i64::MAX)
 }
 
 /// How sessions kept their subscriptions before they had a table of their
@@ -159,20 +136,19 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "sqlite")]
     #[test]
-    fn test_properties_mqtt_cannot_carry_fail_the_statement() {
+    fn test_properties_mqtt_cannot_carry_fail_encoding() {
         use mercurio_core::properties::ResponseTopic;
-        use rusqlite::ToSql;
 
         let properties = MessageProperties {
             response_topic: Some(ResponseTopic::new("a/#".into())),
             ..Default::default()
         };
-        assert!(encode_properties(&properties).to_sql().is_err());
-        assert!(encode_properties(&MessageProperties::default())
-            .to_sql()
-            .is_ok());
+        assert!(matches!(
+            encode_properties(&properties),
+            Err(StorageError::SerializationError(_))
+        ));
+        assert!(encode_properties(&MessageProperties::default()).is_ok());
     }
 
     #[test]

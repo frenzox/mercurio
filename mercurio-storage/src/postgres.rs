@@ -35,7 +35,7 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 use tracing::{info, warn};
 
 use crate::{
-    encoding::{decode_subscriptions, encode_properties, int_to_qos, qos_to_int},
+    encoding::{decode_subscriptions, encode_properties, expiry_to_i64, int_to_qos, qos_to_int},
     BanStore, BatchStore, InflightMessage, LoadedClient, Result, RetainedMessageStore, SessionKey,
     SessionOwner, SessionState, StorageError, StoredBan, StoredClient, StoredSubscription,
     StoredWillMessage, TopicRange, Write,
@@ -306,6 +306,8 @@ async fn migrate(client: &tokio_postgres::Client) -> Result<()> {
         .batch_execute(&format!(
             "SET client_min_messages = warning;
              BEGIN;
+             SET LOCAL statement_timeout = 0;
+             SET LOCAL lock_timeout = 0;
              SELECT pg_advisory_xact_lock({SCHEMA_LOCK_KEY});
              CREATE TABLE IF NOT EXISTS mercurio_schema (version INTEGER NOT NULL);"
         ))
@@ -326,12 +328,14 @@ async fn migrate(client: &tokio_postgres::Client) -> Result<()> {
                 0
             }
         };
+        let version_usize = usize::try_from(version)
+            .map_err(|_| StorageError::OperationFailed(format!("invalid schema version {version}")))?;
         let pending = MIGRATIONS
-            .get(version as usize..)
+            .get(version_usize..)
             .ok_or_else(|| newer_schema(version))?;
         for (index, migration) in pending.iter().enumerate() {
             client.batch_execute(migration).await.db()?;
-            if version as usize + index == SUBSCRIPTIONS_TABLE {
+            if version_usize + index == SUBSCRIPTIONS_TABLE {
                 move_subscriptions(client).await?;
             }
         }
@@ -345,11 +349,13 @@ async fn migrate(client: &tokio_postgres::Client) -> Result<()> {
         Ok(())
     }
     .await;
-    client
-        .batch_execute(if result.is_ok() { "COMMIT" } else { "ROLLBACK" })
-        .await
-        .db()?;
-    result
+    match result {
+        Ok(()) => client.batch_execute("COMMIT").await.db(),
+        Err(err) => {
+            let _ = client.batch_execute("ROLLBACK").await;
+            Err(err)
+        }
+    }
 }
 
 /// Moves the subscriptions sessions kept encoded in their row, before
@@ -441,7 +447,9 @@ async fn check_schema(client: &tokio_postgres::Client) -> Result<()> {
         .db()?
     {
         let version: i32 = row.try_get(0).db()?;
-        if version as usize > MIGRATIONS.len() {
+        let version_usize = usize::try_from(version)
+            .map_err(|_| StorageError::OperationFailed(format!("invalid schema version {version}")))?;
+        if version_usize > MIGRATIONS.len() {
             return Err(newer_schema(version));
         }
     }
@@ -481,7 +489,19 @@ fn narrow<T: TryFrom<i64>>(value: impl Into<i64>, what: &str) -> Result<T> {
 
 fn classify(error: tokio_postgres::Error) -> StorageError {
     let Some(code) = error.code() else {
-        // No answer from the server: the connection failed or closed
+        // No answer from the server: the connection failed or closed.
+        // TLS verification/handshake errors from rustls are permanent
+        // configuration failures, not transient network blips.
+        let tls_error = std::iter::successors(std::error::Error::source(&error), |e| e.source())
+            .any(|e| {
+                e.is::<rustls::Error>()
+                    || e.downcast_ref::<std::io::Error>()
+                        .and_then(|io| io.get_ref())
+                        .is_some_and(|inner| inner.is::<rustls::Error>())
+            });
+        if tls_error {
+            return StorageError::database(error);
+        }
         let io = std::iter::successors(std::error::Error::source(&error), |e| e.source())
             .any(|e| e.is::<std::io::Error>());
         return if error.is_closed() || io {
@@ -502,6 +522,7 @@ fn classify(error: tokio_postgres::Error) -> StorageError {
         &SqlState::ADMIN_SHUTDOWN,
         &SqlState::CRASH_SHUTDOWN,
         &SqlState::CANNOT_CONNECT_NOW,
+        &SqlState::IDLE_SESSION_TIMEOUT,
         // A standby promoted late in a failover
         &SqlState::READ_ONLY_SQL_TRANSACTION,
     ]
@@ -670,19 +691,35 @@ impl PostgresStore {
         {
             return Ok(None);
         }
-        migrate(&client).await?;
-        // Waits for writes of the previous holder already past their check
-        let epoch: i64 = client
-            .query_one(
-                "WITH current AS (SELECT epoch FROM mercurio_lease FOR UPDATE)
-                 UPDATE mercurio_lease SET epoch = (SELECT epoch FROM current) + 1
-                 RETURNING epoch",
-                &[],
-            )
+        // Fence the previous holder before running DDL migrations so its
+        // pooled connections cannot race with schema changes.
+        let has_lease: bool = client
+            .query_one("SELECT to_regclass('mercurio_lease') IS NOT NULL", &[])
             .await
             .db()?
             .try_get(0)
             .db()?;
+        let bump_lease = "WITH current AS (SELECT epoch FROM mercurio_lease FOR UPDATE)
+                          UPDATE mercurio_lease SET epoch = (SELECT epoch FROM current) + 1
+                          RETURNING epoch";
+        let epoch: i64 = if has_lease {
+            let epoch = client
+                .query_one(bump_lease, &[])
+                .await
+                .db()?
+                .try_get(0)
+                .db()?;
+            migrate(&client).await?;
+            epoch
+        } else {
+            migrate(&client).await?;
+            client
+                .query_one(bump_lease, &[])
+                .await
+                .db()?
+                .try_get(0)
+                .db()?
+        };
 
         let fenced = lost_tx.clone();
         let heartbeat = tokio::spawn(async move {
@@ -760,14 +797,142 @@ impl PostgresStore {
 /// back to plaintext when the server has TLS off. libpq's `verify-ca` and
 /// `verify-full` become `require`, which verifies the certificate chain
 /// and host name with rustls.
+/// Rewrites libpq's `verify-ca`/`verify-full` `sslmode` values to `require`
+/// (only within actual query/keyword parameters, never inside passwords) and
+/// reports whether `sslmode` was explicitly set.
+fn normalize_sslmode(url: &str) -> (String, bool) {
+    let is_uri = url
+        .get(..11)
+        .is_some_and(|p| p.eq_ignore_ascii_case("postgres://"))
+        || url
+            .get(..13)
+            .is_some_and(|p| p.eq_ignore_ascii_case("postgresql://"));
+    if is_uri {
+        let Some((base, query_and_frag)) = url.split_once('?') else {
+            return (url.to_string(), false);
+        };
+        let (query, frag) = match query_and_frag.split_once('#') {
+            Some((q, f)) => (q, Some(f)),
+            None => (query_and_frag, None),
+        };
+        let mut explicit = false;
+        let mut out = String::with_capacity(url.len());
+        out.push_str(base);
+        out.push('?');
+        for (i, pair) in query.split('&').enumerate() {
+            if i > 0 {
+                out.push('&');
+            }
+            if let Some((key, value)) = pair.split_once('=') {
+                if key.eq_ignore_ascii_case("sslmode") {
+                    explicit = true;
+                    out.push_str(key);
+                    out.push('=');
+                    if value.eq_ignore_ascii_case("verify-full")
+                        || value.eq_ignore_ascii_case("verify-ca")
+                    {
+                        out.push_str("require");
+                    } else {
+                        out.push_str(value);
+                    }
+                    continue;
+                }
+            }
+            out.push_str(pair);
+        }
+        if let Some(frag) = frag {
+            out.push('#');
+            out.push_str(frag);
+        }
+        return (out, explicit);
+    }
+
+    // Libpq keyword=value format (values may be single-quoted with \' escapes)
+    let mut explicit = false;
+    let mut out = String::with_capacity(url.len());
+    let bytes = url.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let key_start = i;
+        while i < bytes.len() && bytes[i] != b'=' && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let key = &url[key_start..i];
+        out.push_str(key);
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        out.push('=');
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+        let val_start = i;
+        let quoted = i < bytes.len() && bytes[i] == b'\'';
+        if quoted {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                } else if bytes[i] == b'\'' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+        } else {
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+        }
+        let raw_val = &url[val_start..i];
+        if key.eq_ignore_ascii_case("sslmode") {
+            explicit = true;
+            let unquoted = if quoted {
+                raw_val
+                    .strip_prefix('\'')
+                    .and_then(|s| s.strip_suffix('\''))
+                    .unwrap_or(raw_val)
+            } else {
+                raw_val
+            };
+            if unquoted.eq_ignore_ascii_case("verify-full")
+                || unquoted.eq_ignore_ascii_case("verify-ca")
+            {
+                if quoted {
+                    out.push_str("'require'");
+                } else {
+                    out.push_str("require");
+                }
+            } else {
+                out.push_str(raw_val);
+            }
+        } else {
+            out.push_str(raw_val);
+        }
+    }
+    (out, explicit)
+}
+
 fn base_config(url: &str, ca: bool) -> Result<tokio_postgres::Config> {
-    let url = url
-        .replace("sslmode=verify-full", "sslmode=require")
-        .replace("sslmode=verify-ca", "sslmode=require");
+    let (url, explicit_sslmode) = normalize_sslmode(url);
     let mut config: tokio_postgres::Config = url.parse().db()?;
     let local = config.get_hosts().iter().all(|host| match host {
         Host::Tcp(name) => {
-            name == "localhost"
+            name.eq_ignore_ascii_case("localhost")
                 || name
                     .trim_matches(['[', ']'])
                     .parse::<IpAddr>()
@@ -776,7 +941,7 @@ fn base_config(url: &str, ca: bool) -> Result<tokio_postgres::Config> {
         #[cfg(unix)]
         Host::Unix(_) => true,
     });
-    if !url.contains("sslmode=") {
+    if !explicit_sslmode {
         if ca || !local {
             config.ssl_mode(SslMode::Require);
         }
@@ -892,60 +1057,79 @@ fn insert_subscriptions(
 
 /// The statements that apply `write` for the client of `key`, other than
 /// those applied in bulk.
-fn statements(key: &SessionKey, write: &Write) -> Vec<(&'static str, Params)> {
+fn statements(key: &SessionKey, write: &Write) -> Result<Vec<(&'static str, Params)>> {
     match write {
-        Write::SaveSession(session) => vec![
-            (
-                "INSERT INTO sessions
-                 (mount_point, client_id, subscriptions, clean_start, expiry_interval,
-                  expires_at, owner_username, owner_mount_point)
-                 VALUES ($1, $2, ''::BYTEA, $3, $4, $5, $6, $7)
-                 ON CONFLICT (mount_point, client_id) DO UPDATE SET
-                 subscriptions = EXCLUDED.subscriptions, clean_start = EXCLUDED.clean_start,
-                 expiry_interval = EXCLUDED.expiry_interval, expires_at = EXCLUDED.expires_at,
-                 owner_username = EXCLUDED.owner_username,
-                 owner_mount_point = EXCLUDED.owner_mount_point",
-                with_key(
-                    key,
-                    vec![
-                        // No longer used; kept for databases that require it
-                        Box::new(false),
-                        Box::new(session.expiry_interval.map(i64::from)),
-                        Box::new(session.expires_at.map(|t| t as i64)),
-                        Box::new(session.owner.username.clone()),
-                        Box::new(session.owner.mount_point.clone()),
-                    ],
+        Write::SaveSession(session) => {
+            // Deduplicate by topic_filter (keeping the last entry), matching
+            // SqliteStore and preventing PostgreSQL SQLSTATE 21000.
+            let mut deduped: Vec<StoredSubscription> =
+                Vec::with_capacity(session.subscriptions.len());
+            let mut positions: HashMap<&str, usize> = HashMap::new();
+            for sub in &session.subscriptions {
+                if let Some(&pos) = positions.get(sub.topic_filter.as_str()) {
+                    deduped[pos] = sub.clone();
+                } else {
+                    positions.insert(sub.topic_filter.as_str(), deduped.len());
+                    deduped.push(sub.clone());
+                }
+            }
+            let mut stmts = vec![
+                (
+                    "INSERT INTO sessions
+                     (mount_point, client_id, subscriptions, clean_start, expiry_interval,
+                      expires_at, owner_username, owner_mount_point)
+                     VALUES ($1, $2, ''::BYTEA, $3, $4, $5, $6, $7)
+                     ON CONFLICT (mount_point, client_id) DO UPDATE SET
+                     subscriptions = EXCLUDED.subscriptions, clean_start = EXCLUDED.clean_start,
+                     expiry_interval = EXCLUDED.expiry_interval, expires_at = EXCLUDED.expires_at,
+                     owner_username = EXCLUDED.owner_username,
+                     owner_mount_point = EXCLUDED.owner_mount_point",
+                    with_key(
+                        key,
+                        vec![
+                            // No longer used; kept for databases that require it
+                            Box::new(false),
+                            Box::new(session.expiry_interval.map(i64::from)),
+                            Box::new(session.expires_at.map(expiry_to_i64)),
+                            Box::new(session.owner.username.clone()),
+                            Box::new(session.owner.mount_point.clone()),
+                        ],
+                    ),
                 ),
-            ),
-            (
-                "DELETE FROM subscriptions WHERE mount_point = $1 AND client_id = $2",
-                key_params(key),
-            ),
-            insert_subscriptions(key, &session.subscriptions),
-        ],
-        Write::AddSubscription(subscription) => {
-            vec![insert_subscriptions(
-                key,
-                std::slice::from_ref(subscription),
-            )]
+                (
+                    "DELETE FROM subscriptions WHERE mount_point = $1 AND client_id = $2",
+                    key_params(key),
+                ),
+            ];
+            if !deduped.is_empty() {
+                stmts.push(insert_subscriptions(key, &deduped));
+            }
+            Ok(stmts)
         }
-        Write::RemoveSubscription(topic_filter) => vec![(
+        Write::AddSubscription(subscription) => Ok(vec![insert_subscriptions(
+            key,
+            std::slice::from_ref(subscription),
+        )]),
+        Write::RemoveSubscription(topic_filter) => Ok(vec![(
             "DELETE FROM subscriptions
              WHERE mount_point = $1 AND client_id = $2 AND topic_filter = $3",
             with_key(key, vec![Box::new(topic_filter.clone())]),
-        )],
+        )]),
         Write::SetExpiry {
             interval,
             expires_at,
-        } => vec![(
+        } => Ok(vec![(
             "UPDATE sessions SET expiry_interval = $3, expires_at = $4
              WHERE mount_point = $1 AND client_id = $2",
             with_key(
                 key,
-                vec![Box::new(i64::from(*interval)), Box::new(*expires_at as i64)],
+                vec![
+                    Box::new(i64::from(*interval)),
+                    Box::new(expiry_to_i64(*expires_at)),
+                ],
             ),
-        )],
-        Write::StoreWill(will) => vec![(
+        )]),
+        Write::StoreWill(will) => Ok(vec![(
             "INSERT INTO will_messages
              (mount_point, client_id, topic, payload, qos, retain, delay_secs, properties)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
@@ -961,14 +1145,14 @@ fn statements(key: &SessionKey, write: &Write) -> Vec<(&'static str, Params)> {
                     Box::new(qos_to_int(will.qos)),
                     Box::new(will.retain),
                     Box::new(i64::from(will.delay_secs)),
-                    Box::new(encode_properties(&will.properties)),
+                    Box::new(encode_properties(&will.properties)?),
                 ],
             ),
-        )],
-        Write::DeleteWill => vec![(
+        )]),
+        Write::DeleteWill => Ok(vec![(
             "DELETE FROM will_messages WHERE mount_point = $1 AND client_id = $2",
             key_params(key),
-        )],
+        )]),
         Write::StoreInflight(_)
         | Write::ReleaseInflight(_)
         | Write::RemoveInflight(_)
@@ -978,11 +1162,11 @@ fn statements(key: &SessionKey, write: &Write) -> Vec<(&'static str, Params)> {
         | Write::Dequeue(_) => {
             unreachable!("applied in bulk by bulk_statements")
         }
-        Write::ClearQueue => vec![(
+        Write::ClearQueue => Ok(vec![(
             "DELETE FROM queued_messages WHERE mount_point = $1 AND client_id = $2",
             key_params(key),
-        )],
-        Write::DeleteSession => [
+        )]),
+        Write::DeleteSession => Ok([
             "DELETE FROM sessions WHERE mount_point = $1 AND client_id = $2",
             "DELETE FROM subscriptions WHERE mount_point = $1 AND client_id = $2",
             "DELETE FROM will_messages WHERE mount_point = $1 AND client_id = $2",
@@ -992,7 +1176,7 @@ fn statements(key: &SessionKey, write: &Write) -> Vec<(&'static str, Params)> {
         ]
         .into_iter()
         .map(|sql| (sql, key_params(key)))
-        .collect(),
+        .collect()),
     }
 }
 
@@ -1009,7 +1193,7 @@ enum Fate<'a> {
 /// costs about as much as the rows it writes. The changes of a run touch
 /// rows by key only, so applying each key's final state in any order is
 /// the same as applying them in order.
-fn bulk_statements(key: &SessionKey, run: &[&Write]) -> Vec<(&'static str, Params)> {
+fn bulk_statements(key: &SessionKey, run: &[&Write]) -> Result<Vec<(&'static str, Params)>> {
     let mut fates: HashMap<u16, Fate> = HashMap::new();
     // None once removed
     let mut queued: BTreeMap<u64, Option<&Message>> = BTreeMap::new();
@@ -1078,6 +1262,10 @@ fn bulk_statements(key: &SessionKey, run: &[&Write]) -> Vec<(&'static str, Param
         })
         .collect();
     if !stored.is_empty() {
+        let encoded_props: Vec<Vec<u8>> = stored
+            .iter()
+            .map(|(m, _)| encode_properties(&m.properties))
+            .collect::<Result<_>>()?;
         statements.push((
             "INSERT INTO inflight_messages
              (mount_point, client_id, packet_id, topic, payload, qos, dup, sequence, released,
@@ -1105,10 +1293,10 @@ fn bulk_statements(key: &SessionKey, run: &[&Write]) -> Vec<(&'static str, Param
                     column(&stored, |(m, _)| m.dup),
                     column(&stored, |(m, _)| m.sequence as i64),
                     column(&stored, |(m, released)| m.released || *released),
-                    column(&stored, |(m, _)| encode_properties(&m.properties)),
+                    Box::new(encoded_props),
                     column(&stored, |(m, _)| identifiers(&m.subscription_identifiers)),
                     column(&stored, |(m, _)| m.retain),
-                    column(&stored, |(m, _)| m.expires_at.map(|t| t as i64)),
+                    column(&stored, |(m, _)| m.expires_at.map(expiry_to_i64)),
                     column(&stored, |(m, _)| m.share_group.clone()),
                 ],
             ),
@@ -1155,6 +1343,10 @@ fn bulk_statements(key: &SessionKey, run: &[&Write]) -> Vec<(&'static str, Param
         .filter_map(|(sequence, message)| Some((sequence, message.as_ref()?)))
         .collect();
     if !queued.is_empty() {
+        let encoded_props: Vec<Vec<u8>> = queued
+            .iter()
+            .map(|(_, m)| encode_properties(&m.properties))
+            .collect::<Result<_>>()?;
         statements.push((
             "INSERT INTO queued_messages
              (mount_point, client_id, sequence, topic, payload, qos, retain, properties,
@@ -1176,8 +1368,8 @@ fn bulk_statements(key: &SessionKey, run: &[&Write]) -> Vec<(&'static str, Param
                     column(&queued, |(_, m)| m.payload.as_ref().map(|p| p.to_vec())),
                     column(&queued, |(_, m)| qos_to_int(m.qos)),
                     column(&queued, |(_, m)| m.retain),
-                    column(&queued, |(_, m)| encode_properties(&m.properties)),
-                    column(&queued, |(_, m)| m.expires_at.map(|t| t as i64)),
+                    Box::new(encoded_props),
+                    column(&queued, |(_, m)| m.expires_at.map(expiry_to_i64)),
                     column(&queued, |(_, m)| identifiers(&m.subscription_identifiers)),
                     column(&queued, |(_, m)| {
                         m.share_group.as_deref().map(str::to_string)
@@ -1186,7 +1378,7 @@ fn bulk_statements(key: &SessionKey, run: &[&Write]) -> Vec<(&'static str, Param
             ),
         ));
     }
-    statements
+    Ok(statements)
 }
 
 fn column<T, V: ToSql + Sync + Send + 'static>(
@@ -1317,111 +1509,137 @@ impl BatchStore for PostgresStore {
         after: Option<&SessionKey>,
         limit: usize,
     ) -> Result<Vec<LoadedClient>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
         let after_clause = match after {
             Some(_) => "(mount_point, client_id) > ($1, $2)",
             None => "$1::TEXT IS NULL AND $2::TEXT IS NULL",
         };
         let after_mount_point = after.map(SessionKey::stored_mount_point);
         let after_client_id = after.map(|key| key.client_id.as_str());
-        let sessions = self
-            .query(
-                &format!(
+        let client = self.client().await?;
+        client
+            .batch_execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .await
+            .db()?;
+        let outcome = async {
+            let sessions_stmt = client
+                .prepare_cached(&format!(
                     "SELECT s.mount_point, s.client_id, {SESSION_COLUMNS} FROM sessions s
                      WHERE {after_clause} ORDER BY s.mount_point, s.client_id LIMIT $3"
-                ),
-                &[&after_mount_point, &after_client_id, &(limit as i64)],
-            )
-            .await?;
-        let mut clients: HashMap<SessionKey, Result<StoredClient>> = HashMap::new();
-        let mut order = Vec::with_capacity(sessions.len());
-        for row in &sessions {
-            let key = key_from_row(row)?;
-            let stored = session_from_row(row, &key).map(|session| StoredClient {
-                session,
-                will: None,
-                queue: Vec::new(),
-                inflight: Vec::new(),
-                incoming_qos2: Vec::new(),
-            });
-            order.push(key.clone());
-            clients.insert(key, stored);
-        }
-        let Some(last) = order.last().cloned() else {
-            return Ok(Vec::new());
-        };
+                ))
+                .await
+                .db()?;
+            let sessions = client
+                .query(
+                    &sessions_stmt,
+                    &[&after_mount_point, &after_client_id, &limit_i64],
+                )
+                .await
+                .db()?;
+            let mut clients: HashMap<SessionKey, Result<StoredClient>> = HashMap::new();
+            let mut order = Vec::with_capacity(sessions.len());
+            for row in &sessions {
+                let key = key_from_row(row)?;
+                let stored = session_from_row(row, &key).map(|session| StoredClient {
+                    session,
+                    will: None,
+                    queue: Vec::new(),
+                    inflight: Vec::new(),
+                    incoming_qos2: Vec::new(),
+                });
+                order.push(key.clone());
+                clients.insert(key, stored);
+            }
+            let Some(last) = order.last().cloned() else {
+                return Ok(Vec::new());
+            };
 
-        let within = format!(
-            "WHERE {after_clause} AND (mount_point, client_id) <= ($3, $4)
-             ORDER BY mount_point, client_id"
-        );
-        let sql = [
-            format!("SELECT * FROM subscriptions {within}"),
-            format!("SELECT * FROM will_messages {within}"),
-            format!("SELECT * FROM queued_messages {within}, sequence"),
-            format!("SELECT * FROM inflight_messages {within}"),
-            format!("SELECT mount_point, client_id, packet_id FROM incoming_qos2 {within}"),
-        ];
-        let client = self.client().await?;
-        let mut statements = Vec::with_capacity(sql.len());
-        for sql in &sql {
-            statements.push(client.prepare_cached(sql).await.db()?);
-        }
-        let last_mount_point = last.stored_mount_point();
-        let params: [&(dyn ToSql + Sync); 4] = [
-            &after_mount_point,
-            &after_client_id,
-            &last_mount_point,
-            &last.client_id,
-        ];
-        let results = join_all(statements.iter().map(|s| client.query(s, &params))).await;
-        let mut results = results.into_iter();
-        let mut next = || results.next().expect("one result per statement").db();
+            let within = format!(
+                "WHERE {after_clause} AND (mount_point, client_id) <= ($3, $4)
+                 ORDER BY mount_point, client_id"
+            );
+            let sql = [
+                format!("SELECT * FROM subscriptions {within}"),
+                format!("SELECT * FROM will_messages {within}"),
+                format!("SELECT * FROM queued_messages {within}, sequence"),
+                format!("SELECT * FROM inflight_messages {within}"),
+                format!("SELECT mount_point, client_id, packet_id FROM incoming_qos2 {within}"),
+            ];
+            let mut statements = Vec::with_capacity(sql.len());
+            for sql in &sql {
+                statements.push(client.prepare_cached(sql).await.db()?);
+            }
+            let last_mount_point = last.stored_mount_point();
+            let params: [&(dyn ToSql + Sync); 4] = [
+                &after_mount_point,
+                &after_client_id,
+                &last_mount_point,
+                &last.client_id,
+            ];
+            let results = join_all(statements.iter().map(|s| client.query(s, &params))).await;
+            let mut results = results.into_iter();
+            let mut next = || results.next().expect("one result per statement").db();
 
-        type Put = fn(&mut StoredClient, &Row) -> Result<()>;
-        let puts: [Put; 5] = [
-            |client, row| {
-                client
-                    .session
-                    .subscriptions
-                    .push(subscription_from_row(row)?);
-                Ok(())
-            },
-            |client, row| {
-                client.will = Some(will_from_row(row)?);
-                Ok(())
-            },
-            |client, row| {
-                client.queue.push(queued_from_row(row)?);
-                Ok(())
-            },
-            |client, row| {
-                client.inflight.push(inflight_from_row(row)?);
-                Ok(())
-            },
-            |client, row| {
-                client.incoming_qos2.push(incoming_from_row(row)?);
-                Ok(())
-            },
-        ];
-        for put in puts {
-            for row in next()? {
-                let key = key_from_row(&row)?;
-                // Rows of a client without a session are left out
-                let Some(Ok(stored)) = clients.get_mut(&key) else {
-                    continue;
-                };
-                if let Err(e) = put(stored, &row) {
-                    clients.insert(key, Err(e));
+            type Put = fn(&mut StoredClient, &Row) -> Result<()>;
+            let puts: [Put; 5] = [
+                |client, row| {
+                    client
+                        .session
+                        .subscriptions
+                        .push(subscription_from_row(row)?);
+                    Ok(())
+                },
+                |client, row| {
+                    client.will = Some(will_from_row(row)?);
+                    Ok(())
+                },
+                |client, row| {
+                    client.queue.push(queued_from_row(row)?);
+                    Ok(())
+                },
+                |client, row| {
+                    client.inflight.push(inflight_from_row(row)?);
+                    Ok(())
+                },
+                |client, row| {
+                    client.incoming_qos2.push(incoming_from_row(row)?);
+                    Ok(())
+                },
+            ];
+            for put in puts {
+                for row in next()? {
+                    let key = key_from_row(&row)?;
+                    // Rows of a client without a session are left out
+                    let Some(Ok(stored)) = clients.get_mut(&key) else {
+                        continue;
+                    };
+                    if let Err(e) = put(stored, &row) {
+                        clients.insert(key, Err(e));
+                    }
                 }
             }
+            Ok(order
+                .into_iter()
+                .map(|key| LoadedClient {
+                    stored: clients.remove(&key).expect("each client is gathered"),
+                    key,
+                })
+                .collect())
         }
-        Ok(order
-            .into_iter()
-            .map(|key| LoadedClient {
-                stored: clients.remove(&key).expect("each client is gathered"),
-                key,
-            })
-            .collect())
+        .await;
+        match outcome {
+            Ok(loaded) => {
+                client.batch_execute("COMMIT").await.db()?;
+                Ok(loaded)
+            }
+            Err(err) => {
+                let _ = client.batch_execute("ROLLBACK").await;
+                Err(err)
+            }
+        }
     }
 }
 
@@ -1534,11 +1752,11 @@ impl PostgresStore {
                 run.push(write);
                 continue;
             }
-            statements.extend(bulk_statements(key, &run));
+            statements.extend(bulk_statements(key, &run)?);
             run.clear();
-            statements.extend(self::statements(key, write));
+            statements.extend(self::statements(key, write)?);
         }
-        statements.extend(bulk_statements(key, &run));
+        statements.extend(bulk_statements(key, &run)?);
         if statements.is_empty() {
             return Ok(());
         }
@@ -1699,6 +1917,7 @@ impl RetainedMessageStore for PostgresStore {
             )
             .await
             .db()?;
+        let properties = encode_properties(&msg.properties)?;
         let stored = client
             .query_one(
                 &statement,
@@ -1707,8 +1926,8 @@ impl RetainedMessageStore for PostgresStore {
                     &msg.payload.as_deref(),
                     &qos_to_int(msg.qos),
                     &msg.dup,
-                    &encode_properties(&msg.properties),
-                    &msg.expires_at.map(|t| t as i64),
+                    &properties,
+                    &msg.expires_at.map(expiry_to_i64),
                     &origin.map(|o| o.client_id.as_str()),
                     &origin.and_then(|o| o.username.as_deref()),
                 ],
@@ -1727,10 +1946,13 @@ impl RetainedMessageStore for PostgresStore {
         after: Option<&str>,
         limit: usize,
     ) -> Result<Vec<Message>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let now = unix_millis() as i64;
         let (start, end) = match TopicRange::of(topic_filter) {
             TopicRange::Exact(topic) => {
-                if after.is_some_and(|after| after >= topic.as_str()) || limit == 0 {
+                if after.is_some_and(|after| after >= topic.as_str()) {
                     return Ok(Vec::new());
                 }
                 return self
@@ -1752,7 +1974,7 @@ impl RetainedMessageStore for PostgresStore {
             Some(after) if after >= start.as_str() => (after.to_string(), false),
             _ => (start, true),
         };
-        let chunk = limit.max(256) as i64;
+        let chunk = i64::try_from(limit.max(256)).unwrap_or(i64::MAX);
         let mut messages = Vec::new();
         loop {
             let sql = retained_sql(inclusive, end.is_some());
@@ -1830,12 +2052,12 @@ impl BanStore for PostgresStore {
         .iter()
         .map(|row| {
             Ok(StoredBan {
-                kind: row.try_get(0).db()?,
-                value: row.try_get(1).db()?,
-                prefix: row.try_get(2).db()?,
-                reason: row.try_get(3).db()?,
-                created_at: row.try_get::<_, i64>(4).db()? as u64,
-                expires_at: row.try_get::<_, Option<i64>>(5).db()?.map(|t| t as u64),
+                kind: row.try_get(0).col()?,
+                value: row.try_get(1).col()?,
+                prefix: row.try_get(2).col()?,
+                reason: row.try_get(3).col()?,
+                created_at: row.try_get::<_, i64>(4).col()? as u64,
+                expires_at: row.try_get::<_, Option<i64>>(5).col()?.map(|t| t as u64),
             })
         })
         .collect()
@@ -2689,7 +2911,7 @@ mod tests {
             assert_eq!(mode(url, false), SslMode::Require, "{url}");
         }
 
-        // The operator's explicit choice stands
+        // The operator's explicit choice stands, including with spaces around `=`
         assert_eq!(
             mode("postgres://u@db.example.com/m?sslmode=disable", true),
             SslMode::Disable
@@ -2698,6 +2920,15 @@ mod tests {
             mode("postgres://u@db.example.com/m?sslmode=prefer", false),
             SslMode::Prefer
         );
+        assert_eq!(
+            mode("host=db.example.com sslmode = disable user=u", false),
+            SslMode::Disable
+        );
+        // `sslmode=` inside a password must not bypass automatic TLS or corrupt the password
+        let cfg = base_config("postgres://u:sslmode=verify-full@db.example.com/m", false).unwrap();
+        assert_eq!(cfg.get_ssl_mode(), SslMode::Require);
+        assert_eq!(cfg.get_password(), Some(b"sslmode=verify-full".as_slice()));
+        assert_eq!(mode("postgres://u@LOCALHOST/m", false), SslMode::Prefer);
     }
 
     /// The server in the tests has TLS off, as PostgreSQL's images do.
