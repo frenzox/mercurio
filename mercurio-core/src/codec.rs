@@ -3,7 +3,7 @@
 use core::mem;
 
 #[cfg(not(feature = "std"))]
-use alloc::{string::String, vec::Vec};
+use alloc::{string::String, vec, vec::Vec};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
@@ -192,14 +192,15 @@ impl Decoder for String {
             return Err(Error::PacketIncomplete);
         }
 
-        let length = buffer.get_u16();
-        if buffer.remaining() < length as usize {
+        let length = buffer.get_u16() as usize;
+        if buffer.remaining() < length {
             return Err(ReasonCode::MalformedPacket.into());
         }
 
-        let bytes = buffer.copy_to_bytes(length.into());
+        let mut bytes = vec![0u8; length];
+        buffer.copy_to_slice(&mut bytes);
 
-        match String::from_utf8(bytes.to_vec()) {
+        match String::from_utf8(bytes) {
             // U+0000 is never allowed in an MQTT string [MQTT-1.5.4-2]
             Ok(s) if !s.contains('\0') => Ok(s),
             _ => Err(ReasonCode::MalformedPacket.into()),

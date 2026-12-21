@@ -141,8 +141,7 @@ impl fmt::Display for ReasonCode {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for ReasonCode {}
+impl core::error::Error for ReasonCode {}
 
 impl ReasonCode {
     /// 0x00 in DISCONNECT: the connection closes without publishing the

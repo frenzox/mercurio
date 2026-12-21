@@ -15,7 +15,7 @@ use mercurio_core::{
     reason::ReasonCode,
 };
 
-use crate::{push_user_property, set_once, Packet, PacketType};
+use crate::{Packet, PacketType, push_user_property, set_once};
 
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub struct ConnAckFlags {
@@ -253,6 +253,13 @@ impl Packet for ConnAckPacket {
         version: ProtocolVersion,
     ) -> Result<(), EncodeError> {
         crate::write_packet(buffer, |buffer| {
+            // Session Present MUST be 0 on non-Success CONNACK [MQTT-3.2.2-4]
+            // [MQTT-3.2.2-6] and in MQTT 3.1 (which has no Session Present flag).
+            if self.flags.session_present
+                && (self.reason_code != ReasonCode::Success || version == ProtocolVersion::V3_1)
+            {
+                return Err(EncodeError::InvalidSessionPresent);
+            }
             // Fixed header
             buffer.put_u8(PACKET_TYPE << 4);
             crate::encode_length(self.remaining_len(version), buffer)?;
@@ -281,6 +288,9 @@ impl Packet for ConnAckPacket {
             if version.supports_properties() {
                 let flags = ConnAckFlags::decode(buffer)?;
                 let reason_code = crate::decode_reason(buffer, PacketType::ConnAck)?;
+                if flags.session_present && reason_code != ReasonCode::Success {
+                    return Err(ReasonCode::MalformedPacket.into());
+                }
                 let properties = crate::present(ConnAckProperties::decode(buffer)?);
 
                 Ok(ConnAckPacket {
@@ -289,7 +299,7 @@ impl Packet for ConnAckPacket {
                     properties,
                 })
             } else {
-                Self::decode_v3_body(buffer)
+                Self::decode_v3_body(buffer, version)
             }
         })
     }
@@ -307,7 +317,7 @@ impl ConnAckPacket {
         }
     }
 
-    fn decode_v3_body<T: Buf>(buffer: &mut T) -> crate::Result<Self> {
+    fn decode_v3_body<T: Buf>(buffer: &mut T, version: ProtocolVersion) -> crate::Result<Self> {
         let flags = ConnAckFlags::decode(buffer)?;
         let return_code = u8::decode(buffer)?;
 
@@ -322,6 +332,14 @@ impl ConnAckPacket {
             // Reserved [MQTT-3.2.2.3]
             _ => return Err(ReasonCode::MalformedPacket.into()),
         };
+
+        // MQTT 3.1 reserves all CONNACK flag bits as 0, and MQTT 3.1.1
+        // requires Session Present = 0 whenever return code != 0 [MQTT-3.2.2-4].
+        if flags.session_present
+            && (version == ProtocolVersion::V3_1 || reason_code != ReasonCode::Success)
+        {
+            return Err(ReasonCode::MalformedPacket.into());
+        }
 
         Ok(ConnAckPacket {
             flags,

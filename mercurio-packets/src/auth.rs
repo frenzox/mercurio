@@ -14,7 +14,7 @@ use mercurio_core::{
     reason::ReasonCode,
 };
 
-use crate::{push_user_property, set_once, Packet, PacketType};
+use crate::{Packet, PacketType, push_user_property, set_once};
 
 #[derive(Default, PartialEq, Eq, Debug, Clone)]
 pub struct AuthProperties {
@@ -106,17 +106,20 @@ impl Packet for AuthPacket {
             return Err(ReasonCode::MalformedPacket.into());
         }
         crate::decode_packet(buffer, PacketType::Auth, version, |_, buffer| {
-            // Both reason and properties may be omitted [MQTT-3.15.2-1]
-            let reason = if buffer.has_remaining() {
-                crate::decode_reason(buffer, PacketType::Auth)?
-            } else {
-                ReasonCode::Success
-            };
-            let properties = if buffer.has_remaining() {
-                AuthProperties::decode(buffer)?
-            } else {
-                AuthProperties::default()
-            };
+            // Reason code and property length may only be omitted together when
+            // Remaining Length is 0 [MQTT-3.15.2-1]; Remaining Length == 1
+            // (reason code without property length) is malformed.
+            if !buffer.has_remaining() {
+                return Ok(AuthPacket {
+                    reason: ReasonCode::Success,
+                    properties: AuthProperties::default(),
+                });
+            }
+            let reason = crate::decode_reason(buffer, PacketType::Auth)?;
+            if !buffer.has_remaining() {
+                return Err(ReasonCode::MalformedPacket.into());
+            }
+            let properties = AuthProperties::decode(buffer)?;
 
             Ok(AuthPacket { reason, properties })
         })
