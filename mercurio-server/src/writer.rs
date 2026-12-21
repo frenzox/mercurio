@@ -4,15 +4,15 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::{
-        atomic::{AtomicU64, Ordering},
         Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
 use mercurio_storage::{BatchStore, SessionKey, StorageError, Write};
 use tokio::{
-    sync::{mpsc, oneshot, watch, Semaphore},
+    sync::{Semaphore, mpsc, oneshot, watch},
     time::Instant,
 };
 use tracing::{error, info, warn};
@@ -80,6 +80,10 @@ pub(crate) enum Op {
     /// a pending-change permit. Boxed: the channel allocates its slots
     /// ahead, and every client has one.
     Write(Box<[Write]>, bool),
+    /// Sent once when unpaced writes hit `PENDING_LIMIT`, marking the client
+    /// dirty so `reconcile()` snapshots live state whole instead of growing
+    /// the unbounded channel without limit.
+    MarkDirty,
     /// Answered once every change sent before it is applied
     Flush(oneshot::Sender<()>),
 }
@@ -89,6 +93,25 @@ pub(crate) enum Op {
 pub(crate) struct Writer {
     ops: mpsc::UnboundedSender<Op>,
     pending: Arc<Semaphore>,
+    unpaced: Arc<AtomicUsize>,
+    overflowed: Arc<AtomicBool>,
+}
+
+/// Lazy handle for a queue journal: writes through [`Writers`] on demand
+/// without holding a strong [`Writer`] reference, so idle persistent sessions
+/// release their writer task after `LINGER`.
+#[derive(Clone)]
+pub(crate) struct Journal(Arc<dyn Fn(Write) + Send + Sync>);
+
+impl Journal {
+    pub(crate) fn write(&self, write: Write) {
+        (self.0)(write);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_writer(writer: Writer) -> Self {
+        Journal(Arc::new(move |write| writer.write(write)))
+    }
 }
 
 impl Writer {
@@ -96,13 +119,26 @@ impl Writer {
         Writer {
             ops,
             pending: Arc::new(Semaphore::new(PENDING_LIMIT)),
+            unpaced: Arc::new(AtomicUsize::new(0)),
+            overflowed: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    /// Sends a change without waiting, for those bounded by other limits,
-    /// such as the queue's.
+    /// Sends a change without waiting, bounded by `PENDING_LIMIT` so slow or
+    /// retrying storage cannot grow the channel unboundedly; past the limit,
+    /// marks the client dirty for full reconciliation.
     pub(crate) fn write(&self, write: Write) {
-        let _ = self.ops.send(Op::Write(Box::new([write]), false));
+        let queued = self.unpaced.fetch_add(1, Ordering::Relaxed);
+        if queued >= PENDING_LIMIT {
+            self.unpaced.fetch_sub(1, Ordering::Relaxed);
+            if !self.overflowed.swap(true, Ordering::AcqRel) {
+                let _ = self.ops.send(Op::MarkDirty);
+            }
+            return;
+        }
+        if self.ops.send(Op::Write(Box::new([write]), false)).is_err() {
+            self.unpaced.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 
     /// Sends changes, applied in one batch, once fewer than `PENDING_LIMIT`
@@ -214,6 +250,8 @@ impl<S: BatchStore + 'static> Writers<S> {
         // sent is lost, as in a crash, and flushes return at once
         self.tasks.spawn(run(
             Arc::clone(&writer.pending),
+            Arc::clone(&writer.unpaced),
+            Arc::clone(&writer.overflowed),
             Arc::clone(&self.storage),
             key.clone(),
             receiver,
@@ -224,6 +262,13 @@ impl<S: BatchStore + 'static> Writers<S> {
             Arc::clone(&self.health),
         ));
         writer
+    }
+
+    /// A lazy journal handle for `key` that does not pin the writer task
+    /// while the session is idle.
+    pub(crate) fn journal(&self, key: SessionKey) -> Journal {
+        let writers = self.clone();
+        Journal(Arc::new(move |write| writers.write(&key, write)))
     }
 
     pub(crate) fn write(&self, key: &SessionKey, write: Write) {
@@ -276,6 +321,8 @@ impl<S: BatchStore + 'static> Writers<S> {
 #[allow(clippy::too_many_arguments)]
 async fn run<S: BatchStore>(
     pending: Arc<Semaphore>,
+    unpaced: Arc<AtomicUsize>,
+    overflowed: Arc<AtomicBool>,
     storage: Arc<S>,
     key: SessionKey,
     mut ops: mpsc::UnboundedReceiver<Op>,
@@ -345,7 +392,19 @@ async fn run<S: BatchStore>(
                     if !dirty {
                         batch.extend(writes.into_vec());
                     }
-                    permits += usize::from(paced);
+                    if paced {
+                        permits += 1;
+                    } else {
+                        unpaced.fetch_sub(1, Ordering::Relaxed);
+                    }
+                }
+                Op::MarkDirty => {
+                    if !dirty {
+                        batch.clear();
+                        health.dirty.lock().unwrap().insert(key.clone());
+                        dirty = true;
+                        next_reconcile = Instant::now();
+                    }
                 }
                 Op::Flush(done) => flushed.push(done),
             }
@@ -357,6 +416,7 @@ async fn run<S: BatchStore>(
             if !flushed.is_empty() || Instant::now() >= next_reconcile {
                 if reconcile(storage.as_ref(), &key, &health).await {
                     dirty = false;
+                    overflowed.store(false, Ordering::Release);
                     reconcile_delay = RECONCILE_DELAY;
                 } else {
                     next_reconcile = Instant::now() + reconcile_delay;
@@ -637,9 +697,11 @@ mod tests {
         let permanent = || StorageError::OperationFailed("constraint".into());
         let mut retry = Retry::default();
         let delays: Vec<_> = (0..20).map(|_| retry.after(&transient())).collect();
-        assert!(delays
-            .iter()
-            .all(|delay| delay.is_some_and(|d| d <= MAX_DELAY)));
+        assert!(
+            delays
+                .iter()
+                .all(|delay| delay.is_some_and(|d| d <= MAX_DELAY))
+        );
         assert_eq!(delays[19], Some(MAX_DELAY));
 
         // Permanent failures still give the batch up after a few attempts,

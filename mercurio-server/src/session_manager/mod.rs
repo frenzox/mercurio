@@ -3,10 +3,10 @@ use std::{
     sync::{Arc, Weak},
 };
 
-use crate::error::Error;
 use crate::CONNECTIONS;
+use crate::error::Error;
 use tokio::{
-    sync::{watch, Mutex, OwnedMutexGuard},
+    sync::{Mutex, OwnedMutexGuard, watch},
     task::AbortHandle,
     time::{self, Duration},
 };
@@ -14,7 +14,7 @@ use tracing::info;
 use uuid::Uuid;
 
 use mercurio_core::{
-    message::{unix_millis, Message},
+    message::{Message, unix_millis},
     protocol::ProtocolVersion,
     qos::QoS,
     reason::ReasonCode,
@@ -709,7 +709,7 @@ impl<S: BatchStore + 'static> SessionManager<S> {
         let restored = !queue_to_restore.is_empty();
         session.restore_queue(queue_to_restore);
         if journaled {
-            session.start_queue_journal(self.writers.get(&key), restored);
+            session.start_queue_journal(self.writers.journal(key.clone()), restored);
         } else {
             session.stop_queue_journal();
             if restored {
@@ -1071,7 +1071,7 @@ impl<S: BatchStore + 'static> SessionManager<S> {
             let manager = self.shared.state.lock().await;
             if let Some(session) = manager.sessions.get(key).map(|s| s.session()) {
                 if session.generation() == generation {
-                    session.start_queue_journal(self.writers.get(key), false);
+                    session.start_queue_journal(self.writers.journal(key.clone()), false);
                 }
             }
         }
@@ -1082,9 +1082,8 @@ impl<S: BatchStore + 'static> SessionManager<S> {
                     key,
                     Write::SetExpiry {
                         interval: expiry.as_secs().try_into().unwrap_or(u32::MAX),
-                        expires_at: unix_millis().saturating_add(
-                            expiry.as_millis().try_into().unwrap_or(u64::MAX),
-                        ),
+                        expires_at: unix_millis()
+                            .saturating_add(expiry.as_millis().try_into().unwrap_or(u64::MAX)),
                     },
                 );
             }
@@ -1454,7 +1453,7 @@ impl<S: BatchStore + 'static> SessionManager<S> {
         session.restore_queue(queue);
         session.restore_inflight(inflight).await;
         session.restore_incoming_qos2(incoming_qos2).await;
-        session.start_queue_journal(self.writers.get(key), true);
+        session.start_queue_journal(self.writers.journal(key.clone()), true);
         self.shared.persistent.lock().unwrap().insert(key.clone());
 
         self.shared.state.lock().await.sessions.insert(

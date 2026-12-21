@@ -1,8 +1,8 @@
 use std::{
     collections::VecDeque,
     sync::{
-        atomic::{AtomicBool, Ordering},
         Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
     },
 };
 
@@ -10,14 +10,14 @@ use tokio::sync::Notify;
 use tracing::warn;
 
 use mercurio_core::{
-    message::{unix_millis, Message},
+    message::{Message, unix_millis},
     qos::QoS,
 };
 use mercurio_storage::Write;
 
 use crate::{
     sys::{ClientCounters, DropCause, Stats},
-    writer::Writer,
+    writer::Journal,
 };
 
 /// How many messages one session may have waiting to be sent.
@@ -109,7 +109,7 @@ struct QueueState {
     /// Where QoS 1 and 2 messages are recorded, for sessions that outlive
     /// their connection: each is stored as it is queued and removed as it
     /// leaves the queue
-    journal: Option<Writer>,
+    journal: Option<Journal>,
 }
 
 impl Default for MessageQueue {
@@ -251,7 +251,7 @@ impl MessageQueue {
     /// Starts recording QoS 1 and 2 messages in `journal`, beginning with
     /// those already queued unless `recorded`, as when they were restored
     /// from it. Does nothing if the queue is recorded already.
-    pub(crate) fn start_journal(&self, journal: Writer, recorded: bool) {
+    pub(crate) fn start_journal(&self, journal: Journal, recorded: bool) {
         let mut state = self.state.lock().unwrap();
         if state.journal.is_some() {
             return;
@@ -403,7 +403,7 @@ impl QueueState {
     }
 
     /// Records the queued QoS 1 and 2 messages in `journal`.
-    fn record(&self, journal: &Writer) {
+    fn record(&self, journal: &Journal) {
         for (sequence, message) in &self.messages {
             if message.qos != QoS::AtMostOnce {
                 journal.write(Write::Enqueue(*sequence, message.clone()));
@@ -550,7 +550,7 @@ mod tests {
     use bytes::Bytes;
     use tokio::time::timeout;
 
-    use crate::writer::Op;
+    use crate::writer::{Op, Writer};
 
     use super::*;
 
@@ -656,7 +656,7 @@ mod tests {
         })
         .counted_in(Arc::clone(&stats));
         let (journal, mut events) = Writer::channel();
-        queue.start_journal(journal, false);
+        queue.start_journal(Journal::from_writer(journal), false);
         queue.push(numbered(QoS::AtMostOnce, 1));
         queue.push(numbered(QoS::AtLeastOnce, 2));
         queue.push(numbered(QoS::AtMostOnce, 3));
@@ -771,9 +771,11 @@ mod tests {
         queue.push(message(QoS::AtMostOnce));
 
         assert_eq!(queue.pop(true).await.0.qos, QoS::AtMostOnce);
-        assert!(timeout(Duration::from_millis(20), queue.pop(true))
-            .await
-            .is_err());
+        assert!(
+            timeout(Duration::from_millis(20), queue.pop(true))
+                .await
+                .is_err()
+        );
         assert_eq!(queue.pop(false).await.0.qos, QoS::AtLeastOnce);
     }
 
@@ -784,9 +786,9 @@ mod tests {
         queue.push(message(QoS::AtMostOnce));
 
         let (journal, mut events) = Writer::channel();
-        queue.start_journal(journal.clone(), false);
+        queue.start_journal(Journal::from_writer(journal.clone()), false);
         // Already recording: the queued messages aren't recorded again
-        queue.start_journal(journal, false);
+        queue.start_journal(Journal::from_writer(journal), false);
         queue.push(message(QoS::ExactlyOnce));
         queue.stop_journal();
         queue.push(message(QoS::AtLeastOnce));
@@ -819,7 +821,7 @@ mod tests {
         let queue = MessageQueue::default();
         queue.restore(vec![(5, message(QoS::AtLeastOnce))]);
         let (journal, mut events) = Writer::channel();
-        queue.start_journal(journal, true);
+        queue.start_journal(Journal::from_writer(journal), true);
         queue.push(message(QoS::AtLeastOnce));
         assert_eq!(recorded(&mut events), ["6:1"]);
     }
@@ -833,7 +835,7 @@ mod tests {
         assert_eq!(queue.pop(false).await.1, None);
 
         let (journal, _events) = Writer::channel();
-        queue.start_journal(journal, false);
+        queue.start_journal(Journal::from_writer(journal), false);
         queue.push(message(QoS::AtMostOnce));
         queue.push(message(QoS::ExactlyOnce));
         assert_eq!(queue.pop(false).await.1, None);
@@ -877,7 +879,7 @@ mod tests {
         queue.push(message(QoS::AtLeastOnce));
 
         let (journal, mut events) = Writer::channel();
-        queue.start_journal(journal, false);
+        queue.start_journal(Journal::from_writer(journal), false);
         queue.push(message(QoS::ExactlyOnce));
 
         // Both journaled, then the expired one removed, the rest left alone
