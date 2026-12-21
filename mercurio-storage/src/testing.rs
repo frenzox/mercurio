@@ -1122,6 +1122,20 @@ async fn retained_pages(store: &impl MqttStore) {
         .await
         .unwrap()
         .is_empty());
+    // limit == 0 must return no messages for both exact and wildcard filters
+    assert!(store.get_retained_page("p/007", None, 0).await.unwrap().is_empty());
+    assert!(store.get_retained_page("p/#", None, 0).await.unwrap().is_empty());
+    assert!(store.get_retained_page("#", None, 0).await.unwrap().is_empty());
+
+    // A far-future u64::MAX expiry must not wrap negative and expire immediately
+    let mut far_future = message("p/far", "ok");
+    far_future.expires_at = Some(u64::MAX);
+    store.store_retained("p/far", Some(far_future)).await.unwrap();
+    assert_eq!(
+        store.get_retained_page("p/far", None, 10).await.unwrap().len(),
+        1
+    );
+    store.store_retained("p/far", None).await.unwrap();
 
     // The expired message counts until it is removed
     let count = store.count_retained().await.unwrap();
