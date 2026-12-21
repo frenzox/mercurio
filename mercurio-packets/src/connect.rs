@@ -18,7 +18,7 @@ use mercurio_core::{
     reason::ReasonCode,
 };
 
-use crate::{push_user_property, set_once, Packet, PacketType};
+use crate::{Packet, PacketType, push_user_property, set_once};
 
 /// The Connect Flags byte (section 3.1.2.3). It says which optional fields
 /// of the payload follow, so [`ConnectPacket`] derives it from the payload
@@ -467,6 +467,11 @@ impl ConnectPacket {
         let protocol_name = String::decode(buffer)?;
         let protocol_level = u8::decode(buffer)?;
 
+        // An unrecognised protocol name is malformed [MQTT-3.1.2-1]; a known
+        // name with an unsupported level is UnsupportedProtocolVersion.
+        if protocol_name != "MQTT" && protocol_name != "MQIsdp" {
+            return Err(ReasonCode::MalformedPacket.into());
+        }
         let protocol_version = ProtocolVersion::from_name_and_level(&protocol_name, protocol_level)
             .ok_or(ReasonCode::UnsupportedProtocolVersion)?;
 

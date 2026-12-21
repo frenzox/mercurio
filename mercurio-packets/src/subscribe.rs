@@ -18,7 +18,7 @@ use mercurio_core::{
     reason::ReasonCode,
 };
 
-use crate::{push_user_property, set_once, Packet, PacketType};
+use crate::{Packet, PacketType, push_user_property, set_once};
 
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 /// MQTT 5 only.
@@ -211,6 +211,14 @@ impl Packet for SubscribePacket {
             if self.payload.is_empty() {
                 return Err(EncodeError::EmptyPayload(PacketType::Subscribe));
             }
+            if version.supports_properties()
+                && self
+                    .payload
+                    .iter()
+                    .any(|sub| sub.subs_opt.no_local && sub.topic_filter.starts_with("$share/"))
+            {
+                return Err(EncodeError::NoLocalOnSharedSubscription);
+            }
             self.encode_inner(buffer, version.supports_properties())?;
             Ok(())
         })
@@ -291,6 +299,11 @@ impl SubscribePacket {
                     })
             {
                 return Err(ReasonCode::MalformedPacket.into());
+            }
+
+            // It is a Protocol Error to set No Local on a Shared Subscription [MQTT-3.8.3-4]
+            if with_properties && sub.subs_opt.no_local && sub.topic_filter.starts_with("$share/") {
+                return Err(ReasonCode::ProtocolError.into());
             }
 
             payload.push(sub);

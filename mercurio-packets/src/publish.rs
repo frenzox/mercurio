@@ -15,7 +15,7 @@ use mercurio_core::{
     reason::ReasonCode,
 };
 
-use crate::{push_user_property, set_once, Packet, PacketType};
+use crate::{Packet, PacketType, push_user_property, set_once};
 
 #[derive(Default, Debug, PartialEq, Eq, Clone)]
 /// MQTT 5 only.
@@ -119,13 +119,21 @@ impl Packet for PublishPacket {
             match (self.qos_level, self.packet_id) {
                 (QoS::AtMostOnce, None) => {}
                 (QoS::AtMostOnce, Some(_)) | (_, None) => {
-                    return Err(EncodeError::PacketIdMismatch)
+                    return Err(EncodeError::PacketIdMismatch);
                 }
                 (_, Some(0)) => return Err(EncodeError::PacketIdZero),
                 (_, Some(_)) => {}
             }
             if self.dup && self.qos_level == QoS::AtMostOnce {
                 return Err(EncodeError::DupAtQoS0);
+            }
+            let has_alias = version.supports_properties()
+                && self
+                    .properties
+                    .as_ref()
+                    .is_some_and(|p| p.topic_alias.is_some());
+            if self.topic_name.is_empty() && !has_alias {
+                return Err(EncodeError::EmptyTopic);
             }
             self.encode_inner(buffer, version.supports_properties())?;
             Ok(())
@@ -207,6 +215,12 @@ impl PublishPacket {
         } else {
             None
         };
+
+        // An empty Topic Name is only allowed in MQTT 5 with a Topic Alias
+        // [MQTT-3.3.2-1] [MQTT-3.3.2-12].
+        if topic_name.is_empty() && !properties.as_ref().is_some_and(|p| p.topic_alias.is_some()) {
+            return Err(ReasonCode::ProtocolError.into());
+        }
 
         // The payload is the rest of the packet
         let payload = Some(buffer.copy_to_bytes(buffer.remaining()));

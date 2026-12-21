@@ -28,15 +28,15 @@ pub mod unsubscribe;
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 
-use bytes::{buf::Take, Buf, BytesMut};
+use bytes::{Buf, BytesMut, buf::Take};
 
 use mercurio_core::{
+    Result,
     codec::{Decoder, Encoder, VariableByteInteger},
     error::{EncodeError, Error},
     properties::{AuthenticationData, AuthenticationMethod, UserProperty},
     protocol::ProtocolVersion,
     reason::ReasonCode,
-    Result,
 };
 
 use crate::{
@@ -599,7 +599,7 @@ mod tests {
 #[cfg(test)]
 mod robustness_tests {
     use std::{
-        panic::{catch_unwind, AssertUnwindSafe},
+        panic::{AssertUnwindSafe, catch_unwind},
         vec::Vec,
     };
 
@@ -839,7 +839,7 @@ mod robustness_tests {
                 &[0xb0, 0x04, 0x00, 0x01, 0x00, 0x01],
             ),
             ("DISCONNECT", &[0xe0, 0x01, 0x8e], &[0xe0, 0x01, 0x92]),
-            ("AUTH", &[0xf0, 0x01, 0x18], &[0xf0, 0x01, 0x87]),
+            ("AUTH", &[0xf0, 0x02, 0x18, 0x00], &[0xf0, 0x02, 0x87, 0x00]),
         ];
 
         for (name, valid, invalid) in cases {
@@ -856,6 +856,81 @@ mod robustness_tests {
                 parse(invalid)
             );
         }
+    }
+
+    #[test]
+    fn test_protocol_compliance_edge_cases() {
+        let parse =
+            |bytes: &[u8], version| ControlPacket::parse(&mut BytesMut::from(bytes), version);
+        // CONNACK with session_present=1 and non-Success reason code is malformed
+        assert!(matches!(
+            parse(&[0x20, 0x03, 0x01, 0x87, 0x00], ProtocolVersion::V5),
+            Err(Error::Reason(ReasonCode::MalformedPacket))
+        ));
+        assert!(matches!(
+            parse(&[0x20, 0x02, 0x01, 0x05], ProtocolVersion::V3_1_1),
+            Err(Error::Reason(ReasonCode::MalformedPacket))
+        ));
+        // CONNACK with session_present=1 in MQTT 3.1 is malformed
+        assert!(matches!(
+            parse(&[0x20, 0x02, 0x01, 0x00], ProtocolVersion::V3_1),
+            Err(Error::Reason(ReasonCode::MalformedPacket))
+        ));
+        // AUTH with Remaining Length == 1 (missing property length) is malformed
+        assert!(matches!(
+            parse(&[0xf0, 0x01, 0x18], ProtocolVersion::V5),
+            Err(Error::Reason(ReasonCode::MalformedPacket))
+        ));
+        // Empty PUBLISH topic without Topic Alias is ProtocolError
+        assert!(matches!(
+            parse(&[0x30, 0x03, 0x00, 0x00, 0x00], ProtocolVersion::V5),
+            Err(Error::Reason(ReasonCode::ProtocolError))
+        ));
+        assert!(matches!(
+            parse(&[0x30, 0x02, 0x00, 0x00], ProtocolVersion::V3_1_1),
+            Err(Error::Reason(ReasonCode::ProtocolError))
+        ));
+        // Empty PUBLISH topic WITH Topic Alias 1 succeeds
+        assert!(
+            parse(
+                &[0x30, 0x06, 0x00, 0x00, 0x03, 0x23, 0x00, 0x01],
+                ProtocolVersion::V5
+            )
+            .is_ok()
+        );
+        // SUBSCRIBE with no_local on $share/ is ProtocolError [MQTT-3.8.3-4]
+        let mut share_nl = vec![0x82, 0x00, 0x00, 0x01, 0x00];
+        let filter = b"$share/g/a";
+        share_nl.extend_from_slice(&(filter.len() as u16).to_be_bytes());
+        share_nl.extend_from_slice(filter);
+        share_nl.push(0x04); // no_local=1, qos=0
+        share_nl[1] = (share_nl.len() - 2) as u8;
+        assert!(matches!(
+            parse(&share_nl, ProtocolVersion::V5),
+            Err(Error::Reason(ReasonCode::ProtocolError))
+        ));
+        // CONNECT with unknown protocol name is MalformedPacket [MQTT-3.1.2-1]
+        assert!(matches!(
+            parse(
+                &[
+                    0x10, 0x0c, 0x00, 0x04, b'H', b'T', b'T', b'P', 0x05, 0x02, 0x00, 0x3c, 0x00,
+                    0x00
+                ],
+                ProtocolVersion::V5
+            ),
+            Err(Error::Reason(ReasonCode::MalformedPacket))
+        ));
+        // CONNECT with known protocol name "MQTT" and unknown level 6 is UnsupportedProtocolVersion
+        assert!(matches!(
+            parse(
+                &[
+                    0x10, 0x0c, 0x00, 0x04, b'M', b'Q', b'T', b'T', 0x06, 0x02, 0x00, 0x3c, 0x00,
+                    0x00
+                ],
+                ProtocolVersion::V5
+            ),
+            Err(Error::Reason(ReasonCode::UnsupportedProtocolVersion))
+        ));
     }
 
     #[test]

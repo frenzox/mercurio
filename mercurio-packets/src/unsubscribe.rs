@@ -14,7 +14,7 @@ use mercurio_core::{
     reason::ReasonCode,
 };
 
-use crate::{push_user_property, Packet, PacketType};
+use crate::{Packet, PacketType, push_user_property};
 
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub struct UnsubscribeProperties {
