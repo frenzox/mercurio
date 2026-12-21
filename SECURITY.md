@@ -4,8 +4,8 @@
 
 Fixes go into the latest release of each crate: `mercuriod`,
 `mercurioctl`, `recado`, `mercurio-client`, `mercurio-server`,
-`mercurio-storage`, `mercurio-plugin`, `mercurio-packets` and
-`mercurio-core`. Older releases get no fixes; upgrade to the latest one.
+`mercurio-storage`, `mercurio-plugin`, `mercurio-packets`, `mercurio-scram`
+and `mercurio-core`. Older releases get no fixes; upgrade to the latest one.
 
 ## Reporting a vulnerability
 
