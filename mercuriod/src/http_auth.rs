@@ -78,6 +78,15 @@ impl HttpAuth {
     /// The checks `[auth.http]` describes, with its certificate files
     /// loaded.
     pub fn from_config(config: &HttpAuthConfig) -> Result<Self, String> {
+        for (field, url) in [
+            ("user_url", config.user_url.as_deref()),
+            ("acl_url", config.acl_url.as_deref()),
+            ("superuser_url", config.superuser_url.as_deref()),
+        ] {
+            if let Some(url) = url {
+                validate_url(field, url)?;
+            }
+        }
         let mut auth = Self::new(
             config.user_url.clone(),
             config.acl_url.clone(),
@@ -92,6 +101,16 @@ impl HttpAuth {
         if let Some(tls) = tls_config(&files)? {
             auth.agent = RwLock::new(agent(auth.timeout, tls));
             auth.tls_files = Some(files);
+        }
+        if let Some(url) = config
+            .superuser_url
+            .as_deref()
+            .filter(|url| is_plaintext_to_remote(url))
+        {
+            warn!(
+                "[auth.http] superuser_url {} is plain HTTP to another host; use https://",
+                redacted_http_url(url)
+            );
         }
         auth.superuser_url = config.superuser_url.clone();
         Ok(auth)
@@ -112,6 +131,15 @@ impl HttpAuth {
                 redacted_http_url(url)
             );
         }
+        if let Some(url) = acl_url
+            .as_deref()
+            .filter(|url| is_plaintext_to_remote(url))
+        {
+            warn!(
+                "[auth.http] acl_url {} is plain HTTP to another host; use https://",
+                redacted_http_url(url)
+            );
+        }
         Self {
             agent: RwLock::new(agent(timeout, TlsConfig::default())),
             timeout,
@@ -129,13 +157,19 @@ impl HttpAuth {
 
     /// Whether `url` allows `body`: Some(true) on a 2xx status, Some(false)
     /// on a 4xx one, and None when the backend gave no answer. Identical
-    /// checks made meanwhile wait for the same request.
-    async fn allows(&self, url: &str, body: serde_json::Value) -> Option<bool> {
+    /// checks made meanwhile wait for the same request. Returns whether this
+    /// caller performed the request (so only one waiter updates caches).
+    async fn allows(&self, url: &str, body: serde_json::Value) -> (Option<bool>, bool) {
         let waiter = Waiter::join(&self.in_flight, (url.to_string(), body.to_string()));
-        *waiter
+        let mut ran = false;
+        let answer = *waiter
             .answer
-            .get_or_init(|| self.request(url, waiter.key.1.clone()))
-            .await
+            .get_or_init(|| {
+                ran = true;
+                self.request(url, waiter.key.1.clone())
+            })
+            .await;
+        (answer, ran)
     }
 
     async fn request(&self, url: &str, body: String) -> Option<bool> {
@@ -147,11 +181,16 @@ impl HttpAuth {
         // that gave up waiting for it
         let send = move || {
             let _permit = permit;
-            agent
+            let response = agent
                 .post(&target)
                 .header("Content-Type", "application/json")
-                .send(body)
-                .map(|_| ())
+                .send(body)?;
+            let status = response.status();
+            if status.is_success() {
+                Ok(())
+            } else {
+                Err(ureq::Error::StatusCode(status.as_u16()))
+            }
         };
         let failure = match tokio::task::spawn_blocking(send).await {
             Ok(Ok(())) => return Some(true),
@@ -178,9 +217,24 @@ impl HttpAuth {
     }
 }
 
+fn validate_url(field: &str, url: &str) -> Result<(), String> {
+    let uri: ureq::http::Uri = url
+        .parse()
+        .map_err(|_| format!("[auth.http] {field} is not a valid URL"))?;
+    let scheme = uri.scheme_str().unwrap_or_default();
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err(format!("[auth.http] {field} must use http:// or https://"));
+    }
+    if uri.host().is_none_or(str::is_empty) {
+        return Err(format!("[auth.http] {field} must include a host"));
+    }
+    Ok(())
+}
+
 fn agent(timeout: Duration, tls: TlsConfig) -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(timeout))
+        .max_redirects(0)
         .tls_config(tls)
         .build()
         .into()
@@ -251,12 +305,13 @@ fn private_key(path: &str) -> Result<PrivateKey<'static>, String> {
 /// client certificate's.
 impl Reload for HttpAuth {
     fn reload(&self) -> Result<(), String> {
-        let Some(files) = &self.tls_files else {
-            return Ok(());
-        };
-        if let Some(tls) = tls_config(files)? {
-            *self.agent.write().unwrap() = agent(self.timeout, tls);
+        if let Some(files) = &self.tls_files {
+            if let Some(tls) = tls_config(files)? {
+                *self.agent.write().unwrap() = agent(self.timeout, tls);
+            }
         }
+        self.cache.lock().unwrap().clear();
+        self.superusers.lock().unwrap().clear();
         Ok(())
     }
 
@@ -264,7 +319,7 @@ impl Reload for HttpAuth {
         self.tls_files
             .as_ref()
             .and_then(|files| files.ca_path.as_deref().or(files.cert_path.as_deref()))
-            .unwrap_or_default()
+            .unwrap_or("http-auth cache")
     }
 
     fn item(&self) -> &str {
@@ -273,9 +328,10 @@ impl Reload for HttpAuth {
 }
 
 impl HttpAuth {
-    /// Whether `[auth.http]` names certificate files, for a reload to read.
-    pub fn has_tls_files(&self) -> bool {
-        self.tls_files.is_some()
+    /// Whether `[auth.http]` names certificate files or caches answers, for a
+    /// reload to refresh.
+    pub fn is_reloadable(&self) -> bool {
+        self.tls_files.is_some() || self.acl_url.is_some() || self.superuser_url.is_some()
     }
 }
 
@@ -375,6 +431,11 @@ impl<K: Hash + Eq + Clone> Cache<K> {
         self.answers.insert(key.clone(), (allowed, now));
         self.order.push_back((key, now));
     }
+
+    fn clear(&mut self) {
+        self.answers.clear();
+        self.order.clear();
+    }
 }
 
 /// Lets one warning through per `WARN_INTERVAL`, counting the others.
@@ -424,13 +485,16 @@ impl Plugin for HttpAuth {
         let Some(url) = &self.user_url else {
             return ready(Decision::Defer);
         };
+        let Ok(password) = std::str::from_utf8(credentials.password) else {
+            return ready(Decision::Deny);
+        };
         let body = json!({
             "username": credentials.username,
-            "password": String::from_utf8_lossy(credentials.password),
+            "password": password,
             "clientid": client.client_id,
         });
         Box::pin(async move {
-            match self.allows(url, body).await {
+            match self.allows(url, body).await.0 {
                 Some(true) => Decision::Allow,
                 _ => Decision::Deny,
             }
@@ -501,10 +565,12 @@ impl HttpAuth {
                 "topic": topic,
                 "acc": acc,
             });
-            let Some(allowed) = self.allows(url, body).await else {
+            let (Some(allowed), ran) = self.allows(url, body).await else {
                 return Decision::Deny;
             };
-            self.cache.lock().unwrap().insert(key, allowed);
+            if ran {
+                self.cache.lock().unwrap().insert(key, allowed);
+            }
             decision(allowed)
         })
     }
@@ -518,13 +584,15 @@ impl HttpAuth {
         if let Some(superuser) = self.superusers.lock().unwrap().get(username) {
             return superuser;
         }
-        let Some(superuser) = self.allows(url, json!({ "username": username })).await else {
+        let (Some(superuser), ran) = self.allows(url, json!({ "username": username })).await else {
             return false;
         };
-        self.superusers
-            .lock()
-            .unwrap()
-            .insert(username.clone(), superuser);
+        if ran {
+            self.superusers
+                .lock()
+                .unwrap()
+                .insert(username.clone(), superuser);
+        }
         superuser
     }
 }
@@ -1207,5 +1275,114 @@ pub(crate) mod tests {
             PluginStatus::new("http-auth", PluginKind::Builtin)
                 .with_hooks(&["authorize", "authorize_control"])
         );
+    }
+
+    #[tokio::test]
+    async fn test_redirects_and_3xx_statuses_are_denied_and_not_followed() {
+        let target = backend(Duration::ZERO, |_, _| "200 OK");
+        let redirect_target = target.url.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for (i, stream) in listener.incoming().take(3).enumerate() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0; length];
+                let _ = reader.read_exact(&mut body);
+                let reply = match i {
+                    0 => format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {redirect_target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    ),
+                    1 => format!(
+                        "HTTP/1.1 307 Temporary Redirect\r\nLocation: {redirect_target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    ),
+                    _ => "HTTP/1.1 300 Multiple Choices\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string(),
+                };
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+
+        let url = format!("http://127.0.0.1:{port}/auth");
+        let auth = HttpAuth {
+            superuser_url: Some(url.clone()),
+            ..HttpAuth::new(
+                Some(url.clone()),
+                Some(url),
+                Duration::from_secs(5),
+                Duration::from_secs(60),
+            )
+        };
+        let alice = ClientInfo::new("c1", Some("alice".into()));
+
+        // 302 Found must not follow Location to the 200 OK target
+        assert_eq!(check(&auth, "secret").await, Decision::Deny);
+        // 307 Temporary Redirect on superuser_url must not allow
+        assert!(!auth.is_superuser(&alice).await);
+        // 300 Multiple Choices on acl_url must not allow
+        assert_eq!(
+            auth.authorize(&alice, "a/b", Access::Read).await,
+            Decision::Deny
+        );
+        assert_eq!(target.requests.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn test_non_utf8_password_is_denied_without_request() {
+        let server = backend(Duration::ZERO, |_, _| "200 OK");
+        let auth = HttpAuth::new(
+            Some(server.url),
+            None,
+            Duration::from_secs(5),
+            Duration::from_secs(60),
+        );
+        let client = ClientInfo::new("c1", Some("alice".into()));
+        let creds = Credentials::new("alice", &[0xff, 0xfe]);
+        assert_eq!(auth.authenticate(&client, &creds).await, Decision::Deny);
+        assert_eq!(server.requests.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn test_reload_clears_acl_and_superuser_caches() {
+        use crate::reload::Reload;
+
+        let acl = backend(Duration::ZERO, |_, n| if n == 0 { "200 OK" } else { "403 Forbidden" });
+        let auth = acl_auth(acl.url);
+        let alice = ClientInfo::new("c1", Some("alice".into()));
+        assert_eq!(
+            auth.authorize(&alice, "a/b", Access::Read).await,
+            Decision::Allow
+        );
+        // Cached
+        assert_eq!(
+            auth.authorize(&alice, "a/b", Access::Read).await,
+            Decision::Allow
+        );
+        assert_eq!(acl.requests.load(Ordering::SeqCst), 1);
+
+        auth.reload().unwrap();
+        assert_eq!(
+            auth.authorize(&alice, "a/b", Access::Read).await,
+            Decision::Deny
+        );
+        assert_eq!(acl.requests.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn test_invalid_urls_are_refused() {
+        for bad in ["not a url", "ftp://auth.example.com/user", "http:///user"] {
+            let config = tls_config(bad, [None, None, None]);
+            assert!(HttpAuth::from_config(&config).is_err(), "{bad}");
+        }
     }
 }

@@ -832,7 +832,7 @@ fn build_auth(
     }
     // Without authentication, only its access control is used
     if let Some((auth, _, _)) = http.filter(|_| config.enabled || http_acl) {
-        if auth.has_tls_files() {
+        if auth.is_reloadable() {
             reloadable.push(auth.clone());
         }
         plugins.push(auth);
