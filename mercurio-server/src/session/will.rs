@@ -99,9 +99,24 @@ impl Session {
         }
     }
 
-    /// Records the task holding `will`, of the connection of `generation`,
-    /// until its delay passes, aborting it if a newer connection has
-    /// already taken over.
+    /// Spawns and records the task holding `will`, of the connection of
+    /// `generation`, while holding the session lock so the spawned task cannot
+    /// wake and call `claim_pending_will` before `pending_will` is installed.
+    pub(crate) async fn spawn_pending_will(
+        &self,
+        generation: u64,
+        will: WillMessage,
+        spawn: impl FnOnce() -> Option<AbortHandle>,
+    ) {
+        let mut state = self.shared.state.lock().await;
+        if self.generation() == generation {
+            if let Some(task) = spawn() {
+                state.pending_will = Some((task, will, generation));
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) async fn set_pending_will(
         &self,
         generation: u64,

@@ -82,7 +82,8 @@ impl Session {
         let now = unix_millis();
         state.presence.disconnected_at = Some(now / 1000);
         state.presence.session_expiry = expiry;
-        state.presence.expires_at = expiry.map(|e| now + e.as_millis() as u64);
+        state.presence.expires_at =
+            expiry.map(|e| now.saturating_add(e.as_millis().try_into().unwrap_or(u64::MAX)));
     }
 
     /// Records that a connection is starting the session to outlive it by

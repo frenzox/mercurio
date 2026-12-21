@@ -1156,10 +1156,15 @@ impl<St: MqttStore + 'static> Server<St> {
         for (key, will, due) in restored_wills {
             let broker = server.broker.clone();
             let session_manager = session_manager.clone();
+            let max_retained = server.limits.max_retained_messages;
             tasks.spawn(async move {
                 time::sleep(due).await;
                 if session_manager.take_restored_will(&key).await {
-                    publish_will(&broker, will, &key).await;
+                    let owner_username = match session_manager.entry(&key).await {
+                        Some(entry) => entry.session.owner().await.username,
+                        None => None,
+                    };
+                    publish_will(&broker, will, &key, owner_username, max_retained).await;
                     session_manager.restored_will_published(&key).await;
                 }
             });
@@ -1895,7 +1900,11 @@ where
                 .save_changes(&key, resend.dropped.into_iter().map(Write::RemoveInflight))
                 .await;
             for packet in resend.packets {
+                let is_publish = matches!(packet, ControlPacket::Publish(_));
                 Box::pin(self.connection.write_packet(packet)).await?;
+                if is_publish {
+                    Stats::add(&self.stats.messages_sent);
+                }
             }
 
             let _connected = ConnectedGuard::new(Arc::clone(&self.stats));
@@ -1982,6 +1991,8 @@ where
             let session_manager = self.session_manager.clone();
             let will_session = session.clone();
             let will_key = key.clone();
+            let owner_username = session.owner().await.username;
+            let max_retained = self.limits.max_retained_messages;
             let pending = will.clone();
 
             let publish = async move {
@@ -1991,17 +2002,20 @@ where
                         return;
                     }
                 }
-                publish_will(&broker, will, &will_key).await;
-                session_manager.delete_will(&will_key);
+                publish_will(&broker, will, &will_key, owner_username, max_retained).await;
+                session_manager
+                    .delete_will_if_generation(&will_key, generation)
+                    .await;
             };
 
             if delay.is_zero() {
                 Box::pin(publish).await;
-            } else if let Some(task) = self.tasks.spawn(publish) {
-                // Aborted, freeing the will, as soon as a new connection
-                // takes the session over or the session is deleted. Once the
-                // server has stopped, the stored will waits for a restart.
-                session.set_pending_will(generation, task, pending).await;
+            } else {
+                // Spawn while holding the session lock so the task can never
+                // reach `claim_pending_will` before `pending_will` is stored.
+                session
+                    .spawn_pending_will(generation, pending, || self.tasks.spawn(publish))
+                    .await;
             }
         }
 
@@ -2207,6 +2221,14 @@ where
         if validate_publish_topic(topic).is_err() || topic.starts_with('$') {
             return Some(ReasonCode::TopicNameInvalid);
         }
+        let utf8_required = will
+            .properties
+            .as_ref()
+            .and_then(|p| p.payload_format_indicator.as_ref())
+            .is_some_and(|p| p.value == 1);
+        if utf8_required && std::str::from_utf8(&will.payload).is_err() {
+            return Some(ReasonCode::PayloadFormatInvalid);
+        }
         None
     }
 
@@ -2290,8 +2312,18 @@ where
             let window_open = session.can_send_more().await;
             // What a resumed session held back goes before anything newer
             if window_open {
-                if let Some(packet) = session.next_retransmission().await {
+                let (packet, expired) = session.next_retransmission().await;
+                if !expired.is_empty() {
+                    self.session_manager
+                        .save_changes(&key, expired.into_iter().map(Write::RemoveInflight))
+                        .await;
+                }
+                if let Some(packet) = packet {
+                    let is_publish = matches!(packet, ControlPacket::Publish(_));
                     Box::pin(self.connection.write_packet(packet)).await?;
+                    if is_publish {
+                        Stats::add(&self.stats.messages_sent);
+                    }
                     continue;
                 }
             }
@@ -2525,9 +2557,16 @@ where
                             if *expiry == Some(Duration::ZERO) && interval != 0 {
                                 return Err(ReasonCode::ProtocolError.into());
                             }
+                            let was_finite = expiry.is_some();
                             let interval = cap_expiry_interval(interval, &self.limits);
                             *expiry = (interval != u32::MAX)
                                 .then(|| Duration::from_secs(interval.into()));
+                            if was_finite && expiry.is_none() {
+                                session.set_expiry(None).await;
+                                self.session_manager
+                                    .persist_never_expire(key, session.generation())
+                                    .await;
+                            }
                         }
 
                         // Only a normal disconnection discards the will
@@ -2735,24 +2774,45 @@ fn fitting(text: String, client_maximum_packet_size: Option<u32>) -> Option<Reas
     fits.then(|| ReasonString::new(text))
 }
 
-async fn publish_will<St: MqttStore>(broker: &Broker<St>, will: WillMessage, key: &SessionKey) {
+async fn publish_will<St: MqttStore>(
+    broker: &Broker<St>,
+    will: WillMessage,
+    key: &SessionKey,
+    owner_username: Option<String>,
+    max_retained: Option<usize>,
+) {
     info!(
         "Publishing will message for client {} on topic `{}`",
         key, will.topic
     );
 
     let topic: Arc<str> = Arc::from(will.topic.as_str());
+    let mut retain = will.retain;
+    if retain && !will.payload.is_empty() {
+        if let Some(max) = max_retained {
+            if broker.retained_full(&topic, max).await.unwrap_or(false) {
+                warn!(
+                    "Retained message limit ({}) reached; publishing will of `{}` on `{}` without retain",
+                    max, key, topic
+                );
+                retain = false;
+            }
+        }
+    }
     let message = Message {
         packet_id: None, // Will messages don't have packet IDs
         topic: Arc::clone(&topic),
         dup: false,
         qos: will.qos,
-        retain: will.retain,
+        retain,
         payload: Some(will.payload),
         expires_at: Message::expiry_deadline(&will.properties),
         properties: will.properties,
         subscription_identifiers: Vec::new(),
-        origin: None,
+        origin: Some(Arc::new(mercurio_core::message::MessageOrigin {
+            client_id: key.client_id.clone(),
+            username: owner_username,
+        })),
         share_group: None,
     };
 

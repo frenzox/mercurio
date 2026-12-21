@@ -175,10 +175,30 @@ impl Inflight {
         self.unacknowledged_messages.remove(&packet_id).is_some()
     }
 
-    /// The next message held back to resend, flagged as a duplicate.
-    fn next_unsent(&mut self) -> Option<PublishPacket> {
+    /// The next message held back to resend, flagged as a duplicate, skipping
+    /// any that expired while waiting in `unsent` [MQTT-3.3.2-5] and updating
+    /// remaining Message Expiry Interval [MQTT-3.3.2-6].
+    fn next_unsent(&mut self, now: u64, expired: &mut Vec<u16>) -> Option<PublishPacket> {
         while let Some(packet_id) = self.unsent.pop_front() {
-            if let Some(sent) = self.unacknowledged_messages.get(&packet_id) {
+            let is_expired = self
+                .unacknowledged_messages
+                .get(&packet_id)
+                .is_some_and(|sent| sent.expires_at.is_some_and(|deadline| now >= deadline));
+            if is_expired {
+                self.unacknowledged_messages.remove(&packet_id);
+                expired.push(packet_id);
+                continue;
+            }
+            if let Some(sent) = self.unacknowledged_messages.get_mut(&packet_id) {
+                if let Some(deadline) = sent.expires_at {
+                    let remaining_secs = (deadline - now).div_ceil(1000);
+                    sent.publish
+                        .properties
+                        .get_or_insert_with(Default::default)
+                        .message_expiry_interval = Some(MessageExpiryInterval::new(
+                        remaining_secs.try_into().unwrap_or(u32::MAX),
+                    ));
+                }
                 let mut publish = sent.publish.clone();
                 publish.dup = true;
                 return Some(publish);
@@ -425,14 +445,25 @@ impl Session {
     }
 
     /// The next unacknowledged message a resumed session holds back, once
-    /// the window has room for it. Resent before anything newer, keeping
-    /// the order messages were first sent in [MQTT-4.6.0-1].
-    pub(crate) async fn next_retransmission(&self) -> Option<ControlPacket> {
+    /// the window has room for it, plus any packet IDs that expired while
+    /// waiting. Resent before anything newer, keeping the order messages were
+    /// first sent in [MQTT-4.6.0-1].
+    pub(crate) async fn next_retransmission(&self) -> (Option<ControlPacket>, Vec<u16>) {
         let mut session = self.shared.state.lock().await;
         if session.inflight.in_flight() >= session.window() {
-            return None;
+            return (None, Vec::new());
         }
-        session.inflight.next_unsent().map(ControlPacket::Publish)
+        let mut expired = Vec::new();
+        let packet = session
+            .inflight
+            .next_unsent(unix_millis(), &mut expired)
+            .map(ControlPacket::Publish);
+        if !expired.is_empty() {
+            self.shared
+                .queue
+                .count_drop(DropCause::Expired, expired.len() as u64);
+        }
+        (packet, expired)
     }
 
     /// Waits for the next message to send to the client. Cancel safe, and
@@ -561,6 +592,7 @@ impl Session {
             .retain(|packet_id, sent| {
                 let expired = sent.expires_at.is_some_and(|deadline| now >= deadline);
                 if expired {
+                    self.count_drop(DropCause::Expired);
                     resend.dropped.push(*packet_id);
                 }
                 !expired
@@ -785,6 +817,8 @@ mod tests {
 
         assert!(inflight.give_up(packet_id));
         assert!(!inflight.give_up(packet_id));
-        assert!(inflight.next_unsent().is_none());
+        let mut expired = Vec::new();
+        assert!(inflight.next_unsent(unix_millis(), &mut expired).is_none());
+        assert!(expired.is_empty());
     }
 }
