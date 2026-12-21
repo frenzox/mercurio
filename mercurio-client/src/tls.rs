@@ -26,7 +26,12 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     info!("Establishing TLS connection");
-    let (connector, server_name) = build_tls_connector(&options.tls, &options.host)?;
+    let tls_options = options.tls.clone();
+    let host = options.host.clone();
+    let (connector, server_name) =
+        tokio::task::spawn_blocking(move || build_tls_connector(&tls_options, &host))
+            .await
+            .map_err(|e| ClientError::tls(format!("TLS setup failed: {e}"), None))??;
     let stream = timeout(
         options.connect_timeout,
         connector.connect(server_name, stream),

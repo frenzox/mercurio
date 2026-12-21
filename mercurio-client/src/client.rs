@@ -176,13 +176,32 @@ impl MqttClient {
         if fixed {
             return Err(redirected(reason, reference));
         }
+        #[cfg(feature = "websocket")]
+        let websocket = options.websocket_path.is_some();
+        #[cfg(not(feature = "websocket"))]
+        let websocket = false;
+        let mut current_port = options.port;
         for _ in 0..options.max_redirects {
             let mut failure = None;
             let mut next = None;
-            for server in crate::redirect::servers(&reference, options.tls.enabled) {
+            for server in crate::redirect::servers(&reference, options.tls.enabled, websocket) {
+                if let Some(allowed) = &options.redirect_allowed_hosts {
+                    let host = server.host.to_ascii_lowercase();
+                    if !allowed.iter().any(|h| h == &host) {
+                        warn!(
+                            "Skipping redirect to host `{}` outside redirect_allow_hosts",
+                            server.host
+                        );
+                        continue;
+                    }
+                }
                 let mut attempt = options.clone();
-                attempt.port = server.port.unwrap_or(options.port);
+                attempt.port = server.port.unwrap_or(current_port);
                 attempt.host = server.host;
+                #[cfg(feature = "websocket")]
+                if let Some(path) = server.path {
+                    attempt.websocket_path = Some(path);
+                }
                 info!(
                     "Redirected ({:?}) to {}:{}",
                     reason, attempt.host, attempt.port
@@ -192,8 +211,12 @@ impl MqttClient {
                 // send the client on
                 let reached = matches!(opened, Ok(_) | Err(ClientError::Redirected { .. }));
                 if reached && reason == ReasonCode::ServerMoved {
-                    options.host = attempt.host;
+                    options.host = attempt.host.clone();
                     options.port = attempt.port;
+                    #[cfg(feature = "websocket")]
+                    {
+                        options.websocket_path = attempt.websocket_path.clone();
+                    }
                 }
                 match opened {
                     Ok(opened) => return Ok(opened),
@@ -201,6 +224,7 @@ impl MqttClient {
                         reason,
                         server_reference,
                     }) => {
+                        current_port = attempt.port;
                         next = Some((reason, server_reference));
                         break;
                     }
@@ -218,12 +242,17 @@ impl MqttClient {
         Err(redirected(reason, reference))
     }
 
-    /// Opens the transport and performs the CONNECT handshake.
+    /// Opens the transport and performs the CONNECT handshake within a single
+    /// overall `connect_timeout` deadline.
     async fn open_once(options: &ConnectOptions) -> Result<(Connection, Session)> {
-        let (stream, tls_exporter) = Self::open_stream(options).await?;
-        let mut connection = Connection::new(stream, tls_exporter, options);
-        let session = Self::perform_connect(&mut connection, options).await?;
-        Ok((connection, session))
+        timeout(options.connect_timeout, async {
+            let (stream, tls_exporter) = Self::open_stream(options).await?;
+            let mut connection = Connection::new(stream, tls_exporter, options);
+            let session = Self::perform_connect(&mut connection, options).await?;
+            Ok((connection, session))
+        })
+        .await
+        .map_err(|_| ClientError::Timeout)?
     }
 
     /// Opens the byte stream to the broker, TLS handshake included, with
@@ -248,13 +277,15 @@ impl MqttClient {
             return Ok((Box::new(stream), None));
         }
 
-        let addr = format!("{}:{}", options.host, options.port);
-        info!("Connecting to MQTT broker at {}", addr);
+        info!("Connecting to MQTT broker at {}:{}", options.host, options.port);
 
-        let stream = timeout(connect_timeout, TcpStream::connect(&addr))
-            .await
-            .map_err(|_| ClientError::Timeout)?
-            .map_err(ClientError::ConnectionFailed)?;
+        let stream = timeout(
+            connect_timeout,
+            TcpStream::connect((options.host.as_str(), options.port)),
+        )
+        .await
+        .map_err(|_| ClientError::Timeout)?
+        .map_err(ClientError::ConnectionFailed)?;
         // Each packet is written whole, so Nagle would only delay it
         let _ = stream.set_nodelay(true);
 
@@ -285,7 +316,10 @@ impl MqttClient {
             .write_packet(ControlPacket::Connect(connect_packet))
             .await?;
 
-        // Answer the broker's challenges until it sends CONNACK
+        // Answer the broker's challenges until it sends CONNACK (bounded so a
+        // misbehaving peer cannot loop indefinitely)
+        const MAX_AUTH_ROUNDS: usize = 16;
+        let mut rounds = 0;
         let connack = loop {
             let packet = timeout(options.connect_timeout, connection.read_packet())
                 .await
@@ -299,11 +333,20 @@ impl MqttClient {
             let ControlPacket::Auth(auth) = packet else {
                 break packet;
             };
+            rounds += 1;
+            if rounds > MAX_AUTH_ROUNDS {
+                return Err(ClientError::Protocol("too many AUTH rounds".into()));
+            }
             let (Some(authenticator), ReasonCode::ContinueAuthentication) =
                 (&options.authenticator, auth.reason)
             else {
                 return Err(ClientError::Protocol("unexpected AUTH".into()));
             };
+            let expected_method = authenticator.lock().method().to_string();
+            let got_method = auth.properties.auth_method.as_ref().map(|m| m.value.as_str());
+            if got_method != Some(expected_method.as_str()) {
+                return Err(ClientError::BrokerViolation(ReasonCode::ProtocolError));
+            }
             let answer = auth_answer(authenticator, auth.properties.auth_data.map(|d| d.value))
                 .map_err(ClientError::AuthenticationFailed)?;
             connection.write_packet(answer).await?;
@@ -350,6 +393,15 @@ impl MqttClient {
                     .and_then(|p| p.server_keepalive.as_ref())
                     .map_or(options.keep_alive, |k| k.value);
                 if let Some(authenticator) = &options.authenticator {
+                    if let Some(method) = ack
+                        .properties
+                        .as_ref()
+                        .and_then(|p| p.authentication_method.as_ref())
+                    {
+                        if method.value != authenticator.lock().method() {
+                            return Err(ClientError::BrokerViolation(ReasonCode::ProtocolError));
+                        }
+                    }
                     let data = ack
                         .properties
                         .as_ref()
@@ -481,7 +533,11 @@ impl MqttClient {
             topic_aliases: HashMap::new(),
             topic_alias_maximum: options.topic_alias_maximum,
             outbound_aliases: OutboundAliases::new(options.outbound_topic_aliases),
-            receive_maximum: options.receive_maximum.unwrap_or(u16::MAX),
+            receive_maximum: if options.protocol_version.supports_reason_codes() {
+                options.receive_maximum.unwrap_or(u16::MAX)
+            } else {
+                u16::MAX
+            },
             authenticator: options.authenticator.clone(),
             reauthentication: None,
             pending_events: VecDeque::new(),
@@ -567,6 +623,12 @@ impl MqttClient {
                     match state.resubscribe(options.connect_timeout).await {
                         Ok(events) => held = events,
                         Err(lost) => {
+                            // Emit Reconnected before looping back so any held
+                            // events and the next Disconnected stay balanced
+                            state.deliver(Event::Reconnected { session_present });
+                            for event in std::mem::take(&mut state.pending_events) {
+                                state.deliver(event);
+                            }
                             reason = lost;
                             continue;
                         }
@@ -574,6 +636,11 @@ impl MqttClient {
                 } else {
                     state.subscriptions.clear();
                     lock(&state.response_topics).clear();
+                    // Fail in-flight requests promptly since their response
+                    // topic subscriptions were cleared on this clean session
+                    for (_, (_, reply)) in state.requests.drain() {
+                        drop(reply);
+                    }
                 }
             }
             state.deliver(Event::Reconnected { session_present });
@@ -1038,7 +1105,10 @@ fn should_reconnect(reason: &DisconnectReason) -> bool {
 /// credentials, a ban, an unsupported version or a redirection don't.
 fn refused_for_good(error: &ClientError) -> bool {
     match error {
-        ClientError::Redirected { .. } => true,
+        ClientError::Redirected { .. }
+        | ClientError::AuthenticationFailed(_)
+        | ClientError::Tls { .. }
+        | ClientError::InvalidArgument(_) => true,
         ClientError::ConnectionRefused(reason) => !transient_refusal(*reason),
         _ => false,
     }
@@ -1411,8 +1481,25 @@ impl EventLoop {
             }
         }
         self.held = Some(VecDeque::new());
+        let max_packet = self.limits.maximum_packet_size.unwrap_or(u32::MAX) as usize;
         for (id, filters) in groups {
-            self.subscribe(filters, id, None).await;
+            // Chunk filters so combined SUBSCRIBE packets stay within the
+            // broker's maximum_packet_size
+            let mut batch: Filters = Vec::new();
+            let mut batch_bytes = 16usize;
+            for (topic, opts) in filters {
+                let entry_bytes = 2 + topic.len() + 1;
+                if !batch.is_empty() && batch_bytes.saturating_add(entry_bytes) > max_packet {
+                    let send = std::mem::take(&mut batch);
+                    self.subscribe(send, id, None).await;
+                    batch_bytes = 16;
+                }
+                batch_bytes = batch_bytes.saturating_add(entry_bytes);
+                batch.push((topic, opts));
+            }
+            if !batch.is_empty() {
+                self.subscribe(batch, id, None).await;
+            }
         }
         let answered = time::timeout(wait, async {
             while self.subscribes.values().any(|p| p.response.is_none()) {
@@ -1541,6 +1628,12 @@ impl EventLoop {
         else {
             return Err(ClientError::BrokerViolation(ReasonCode::ProtocolError));
         };
+        let expected_method = authenticator.lock().method().to_string();
+        if let Some(method) = auth.properties.auth_method.as_ref() {
+            if method.value != expected_method {
+                return Err(ClientError::BrokerViolation(ReasonCode::ProtocolError));
+            }
+        }
         let data = auth.properties.auth_data.map(|d| d.value);
         let result = match auth.reason {
             ReasonCode::ContinueAuthentication => match auth_answer(authenticator, data) {
@@ -1729,13 +1822,27 @@ impl EventLoop {
     /// Sends publishes held back by Receive Maximum while there is room,
     /// those resumed from the previous connection first.
     async fn send_waiting(&mut self) {
-        while self.in_flight() < self.window() {
+        while self.in_flight() < self.window() && !self.connection.is_broken() {
             let resumed = self
                 .outgoing
                 .iter_mut()
                 .filter(|(_, o)| !o.sent)
                 .min_by_key(|(_, o)| o.seq);
             if let Some((&packet_id, outgoing)) = resumed {
+                let qos_exceeds =
+                    (outgoing.packet.qos_level as u8) > (self.limits.maximum_qos as u8);
+                let retain_disallowed = outgoing.packet.retain && !self.limits.retain_available;
+                if qos_exceeds || retain_disallowed {
+                    let err = if qos_exceeds {
+                        ClientError::NotSupported("this QoS")
+                    } else {
+                        ClientError::NotSupported("retained messages")
+                    };
+                    if let Some(outgoing) = self.outgoing.remove(&packet_id) {
+                        let _ = outgoing.response.send(Err(err));
+                    }
+                    continue;
+                }
                 outgoing.sent = true;
                 let packet = ControlPacket::Publish(outgoing.packet.clone());
                 match self.connection.write_packet(packet).await {
@@ -1921,7 +2028,19 @@ impl EventLoop {
                     },
                 );
             }
-            Err(e) => fail(response, e),
+            Err(e) => {
+                if response.is_none() && matches!(e, ClientError::PacketTooLarge) {
+                    let reason = ReasonCode::PacketTooLarge;
+                    for (topic, _) in &topics {
+                        self.subscriptions.retain(|s| s.filter != *topic);
+                        self.deliver(Event::ResubscribeFailed {
+                            topic: topic.clone(),
+                            reason,
+                        });
+                    }
+                }
+                fail(response, e);
+            }
         }
     }
 
@@ -2099,6 +2218,9 @@ impl EventLoop {
             }
             ControlPacket::SubAck(ack) => {
                 if let Some(mut pending) = self.subscribes.remove(&ack.packet_id) {
+                    if ack.payload.len() != pending.topics.len() {
+                        return Err(ClientError::BrokerViolation(ReasonCode::ProtocolError));
+                    }
                     let results: Vec<SubscribeResult> = pending
                         .topics
                         .iter()
@@ -2122,6 +2244,9 @@ impl EventLoop {
             }
             ControlPacket::UnsubAck(ack) => {
                 if let Some(pending) = self.unsubscribes.remove(&ack.packet_id) {
+                    if self.reports_reasons && ack.payload.len() != pending.topics.len() {
+                        return Err(ClientError::BrokerViolation(ReasonCode::ProtocolError));
+                    }
                     // MQTT 3.x UNSUBACKs carry no reason codes
                     let reasons = ack
                         .payload
@@ -2160,6 +2285,9 @@ impl EventLoop {
             .and_then(|p| p.topic_alias.as_ref())
             .map(|a| a.value)
         else {
+            if publish.topic_name.is_empty() {
+                return Err(ClientError::BrokerViolation(ReasonCode::ProtocolError));
+            }
             return Ok(());
         };
         if alias == 0 || alias > self.topic_alias_maximum {
@@ -2203,7 +2331,6 @@ impl EventLoop {
     /// PUBACK for QoS 1; PUBREC for QoS 2, which then awaits PUBREL.
     async fn send_acknowledgement(&mut self, packet_id: u16, qos: QoS) -> Result<()> {
         let packet = if qos == QoS::ExactlyOnce {
-            self.incoming_qos2.insert(packet_id);
             ControlPacket::PubRec(PubRecPacket {
                 packet_id,
                 reason: ReasonCode::Success,
@@ -2216,7 +2343,11 @@ impl EventLoop {
                 properties: None,
             })
         };
-        self.connection.write_packet(packet).await
+        self.connection.write_packet(packet).await?;
+        if qos == QoS::ExactlyOnce {
+            self.incoming_qos2.insert(packet_id);
+        }
+        Ok(())
     }
 
     /// QoS 1 and 2 messages the broker has sent and this client hasn't
