@@ -21,3 +21,4 @@ pbkdf2.workspace = true
 sha2.workspace = true
 stringprep = "0.1.5"
 subtle = "2.6"
+zeroize = "1.9"
