@@ -88,13 +88,15 @@ where
     S: AsyncRead + Unpin,
 {
     let mut head = Vec::new();
-    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+    let mut scan = 0;
+    while !head[scan..].windows(4).any(|w| w == b"\r\n\r\n") {
         if head.len() >= MAX_HEAD {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "request head too long",
             ));
         }
+        scan = head.len().saturating_sub(3);
         let mut chunk = [0u8; 1024];
         let read = stream.read(&mut chunk).await?;
         if read == 0 {
@@ -130,7 +132,8 @@ where
         stream.write_all(&status("503 Service Unavailable")).await?;
         return stream.shutdown().await;
     };
-    let mut words = head.split_whitespace();
+    let request_line = head.lines().next().unwrap_or("");
+    let mut words = request_line.split_whitespace();
     let (method, target) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
     let found = match (method, site.endpoint(target), &site.dir) {
         ("GET" | "HEAD", Some(endpoint), _) => Found::Page(page(endpoint).await),
@@ -190,7 +193,16 @@ async fn find(dir: &Path, target: &str) -> Found {
     let Some(path) = file_path(dir, target) else {
         return not_found;
     };
-    let Ok(metadata) = tokio::fs::metadata(&path).await else {
+    let Ok(root) = tokio::fs::canonicalize(dir).await else {
+        return not_found;
+    };
+    let Ok(canonical) = tokio::fs::canonicalize(&path).await else {
+        return not_found;
+    };
+    if !canonical.starts_with(&root) {
+        return not_found;
+    }
+    let Ok(metadata) = tokio::fs::metadata(&canonical).await else {
         return not_found;
     };
     if metadata.is_dir() {
@@ -202,16 +214,23 @@ async fn find(dir: &Path, target: &str) -> Found {
     if !metadata.is_file() {
         return not_found;
     }
-    match File::open(&path).await {
-        Ok(file) => Found::File(file, path, metadata.len()),
-        Err(_) => not_found,
+    let Ok(file) = File::open(&canonical).await else {
+        return not_found;
+    };
+    let Ok(opened) = file.metadata().await else {
+        return not_found;
+    };
+    if !opened.is_file() {
+        return not_found;
     }
+    Found::File(file, canonical, opened.len())
 }
 
 /// Where a directory named by `target` is, with its trailing slash and
 /// query. Rebuilt from the path's segments, so `//host` can't send the
 /// client to another host. None when `target` had the slash already.
 fn redirect(target: &str) -> Option<String> {
+    let target = target.split('#').next().unwrap_or(target);
     let (path, query) = match target.split_once('?') {
         Some((path, query)) => (path, Some(query)),
         None => (target, None),
@@ -383,5 +402,33 @@ mod tests {
         );
         assert_eq!(redirect("").as_deref(), Some("/"));
         assert_eq!(redirect("/docs/"), None);
+        assert_eq!(redirect("/docs#frag").as_deref(), Some("/docs/"));
+        assert_eq!(redirect("/docs?x=1#frag").as_deref(), Some("/docs/?x=1"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_symlinks_leaving_http_dir_are_not_served() {
+        let base = std::env::temp_dir().join(format!(
+            "mercurio-http-symlink-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("public");
+        std::fs::create_dir_all(&root).unwrap();
+        let secret = base.join("secret.txt");
+        std::fs::write(&secret, "top-secret").unwrap();
+        std::fs::write(root.join("ok.txt"), "hello").unwrap();
+        std::os::unix::fs::symlink(&secret, root.join("escape.txt")).unwrap();
+
+        let site = Site::new(Some(root.clone()), false, false);
+        let ok = answer(&site, "GET /ok.txt HTTP/1.1\r\n\r\n").await;
+        assert!(ok.starts_with("HTTP/1.1 200 OK\r\n"), "{ok}");
+        assert!(ok.ends_with("\r\n\r\nhello"), "{ok}");
+
+        let escaped = answer(&site, "GET /escape.txt HTTP/1.1\r\n\r\n").await;
+        assert!(escaped.starts_with("HTTP/1.1 404 Not Found\r\n"), "{escaped}");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
