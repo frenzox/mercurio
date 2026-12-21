@@ -51,6 +51,8 @@ pub enum TlsError {
         #[source]
         source: rustls::pki_types::pem::Error,
     },
+    #[error("No certificate revocation lists found in '{path}'")]
+    NoRevocationLists { path: String },
     #[error("Failed to read key from '{path}': {source}")]
     ReadKey {
         path: String,
@@ -71,7 +73,7 @@ pub enum TlsError {
     NotFromFiles,
 }
 
-/// A listener whose settings can't be served together.
+/// A listener or broker setting that can't be served.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct ConfigError {
@@ -81,10 +83,34 @@ pub struct ConfigError {
     /// Its address or socket path; empty for a socket without one
     pub name: String,
     pub kind: ConfigErrorKind,
+    broker: bool,
+}
+
+impl ConfigError {
+    pub(crate) fn listener(listener: usize, name: String, kind: ConfigErrorKind) -> Self {
+        Self {
+            listener,
+            name,
+            kind,
+            broker: false,
+        }
+    }
+
+    pub(crate) fn broker(kind: ConfigErrorKind) -> Self {
+        Self {
+            listener: 0,
+            name: String::new(),
+            kind,
+            broker: true,
+        }
+    }
 }
 
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.broker {
+            return write!(f, "broker configuration: {}", self.kind);
+        }
         match self.name.is_empty() {
             true => write!(f, "listener {}: {}", self.listener, self.kind),
             false => write!(
@@ -124,6 +150,12 @@ pub enum ConfigErrorKind {
          points' topics"
     )]
     MountPointWildcard(String),
+    #[error(
+        "mount point `{0}` is invalid: mount points cannot start with `$` or contain null bytes"
+    )]
+    InvalidMountPoint(String),
+    #[error("{0} must be greater than zero")]
+    ZeroLimit(&'static str),
     /// Names the setting: `http_dir`, `allowed_origins`, `health` or
     /// `metrics`
     #[error("{0} only applies to WebSocket listeners")]

@@ -11,18 +11,18 @@ use mercurio_core::{
     topic::validate_publish_topic,
 };
 use mercurio_packets::{
-    puback::PubAckPacket, pubcomp::PubCompPacket, publish::PublishPacket, pubrec::PubRecPacket,
-    pubrel::PubRelPacket, ControlPacket,
+    ControlPacket, puback::PubAckPacket, pubcomp::PubCompPacket, publish::PublishPacket,
+    pubrec::PubRecPacket, pubrel::PubRelPacket,
 };
 use mercurio_storage::{RetainedMessageStore, Write};
 use tracing::warn;
 
-use super::{message_properties, Handled, Session};
+use super::{Handled, Session, message_properties};
 use crate::{
     acl::Access,
     broker::Broker,
     error::{Error, Result},
-    plugin::{is_control, Chain, MessageAction, PluginMessage},
+    plugin::{Chain, MessageAction, PluginMessage, is_control},
 };
 
 /// Ends the connection of a client whose PUBLISH couldn't be stored, such
@@ -287,7 +287,7 @@ impl Session {
             hooked_properties = Some(message.properties);
         }
 
-        if packet.topic_name.starts_with("$CONTROL/") {
+        if is_control(&packet.topic_name) {
             let identity = self.identity().await;
             let payload = packet.payload.clone().unwrap_or_default();
             if let Some(answer) = chain.control(&identity, &packet.topic_name, payload).await {
@@ -321,6 +321,33 @@ impl Session {
                 }
                 return response;
             }
+            // Control topics without a handling plugin are never forwarded or
+            // retained on the normal topic tree; report NoMatchingSubscribers
+            // to MQTT 5 publishers.
+            let reports_reasons = self
+                .shared
+                .state
+                .lock()
+                .await
+                .client
+                .protocol_version
+                .supports_reason_codes();
+            if reports_reasons {
+                return response.map(|ack| {
+                    ack.map(|ack| match ack {
+                        ControlPacket::PubAck(mut puback) => {
+                            puback.reason = ReasonCode::NoMatchingSubscribers;
+                            ControlPacket::PubAck(puback)
+                        }
+                        ControlPacket::PubRec(mut pubrec) => {
+                            pubrec.reason = ReasonCode::NoMatchingSubscribers;
+                            ControlPacket::PubRec(pubrec)
+                        }
+                        other => other,
+                    })
+                });
+            }
+            return response;
         }
 
         // Only retained messages are checked against their publisher later
@@ -410,8 +437,15 @@ impl Session {
                 properties: None,
             }))),
             (QoS::ExactlyOnce, Some(packet_id)) => {
-                // A successful PUBREC still expects the PUBREL exchange
+                // A successful PUBREC still expects the PUBREL exchange;
+                // enforce Receive Maximum so refused MQTT 3.x QoS 2 publishes
+                // cannot grow `incoming_qos2` unboundedly.
                 if !reports_reasons {
+                    if !session.incoming_qos2.contains(&packet_id)
+                        && session.incoming_qos2.len() >= usize::from(session.receive_maximum)
+                    {
+                        return Err(ReasonCode::ReceiveMaximumExceeded.into());
+                    }
                     session.incoming_qos2.insert(packet_id);
                 }
                 Ok(Some(ControlPacket::PubRec(PubRecPacket {
@@ -426,7 +460,8 @@ impl Session {
 
     pub(crate) async fn handle_pubrel(&mut self, packet: PubRelPacket) -> Result<Handled> {
         let mut session = self.shared.state.lock().await;
-        let reason = if session.incoming_qos2.remove(&packet.packet_id) {
+        let removed = session.incoming_qos2.remove(&packet.packet_id);
+        let reason = if removed {
             ReasonCode::Success
         } else {
             session.unknown_packet_id_reason()
@@ -438,7 +473,7 @@ impl Session {
                 reason,
                 properties: None,
             })),
-            write: Some(Write::RemoveIncomingQos2(packet.packet_id)),
+            write: removed.then_some(Write::RemoveIncomingQos2(packet.packet_id)),
         })
     }
 

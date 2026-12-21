@@ -702,12 +702,6 @@ impl Session {
         let mut session = self.shared.state.lock().await;
         match result {
             AuthResult::Success { username, data } => {
-                // Re-authentication must not switch to a different security
-                // principal than the session owner.
-                if username != session.owner.username {
-                    session.auth_exchange = None;
-                    return Err(ReasonCode::NotAuthorized.into());
-                }
                 session.auth_exchange = None;
                 session.verified_user = username;
                 // An AUTH with properties names its method [MQTT-3.15.2-1]

@@ -1,8 +1,8 @@
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicUsize, Ordering},
         Arc, RwLock,
+        atomic::{AtomicUsize, Ordering},
     },
 };
 
@@ -33,9 +33,19 @@ impl<T> ShareGroup<T> {
     /// chosen, so members `choose` skips don't shift the rotation.
     fn pick(&self, choose: &mut impl FnMut(&[(u64, T)], usize) -> Option<usize>) {
         let len = self.members.len();
-        let turn = self.next.load(Ordering::Relaxed) % len;
-        let next = choose(&self.members, turn).unwrap_or(turn) + 1;
-        self.next.store(next % len, Ordering::Relaxed);
+        let prev = self.next.fetch_add(1, Ordering::Relaxed);
+        let turn = prev % len;
+        if let Some(chosen) = choose(&self.members, turn) {
+            if chosen != turn {
+                let extra = (chosen + len - turn) % len;
+                let _ = self.next.compare_exchange(
+                    prev.wrapping_add(1),
+                    prev.wrapping_add(1).wrapping_add(extra),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
+            }
+        }
     }
 }
 

@@ -104,6 +104,26 @@ impl Pacing {
             _ => false,
         }
     }
+
+    /// How much grace remains before a client still over its rate should be
+    /// disconnected, if grace is configured and the client is currently over.
+    pub(super) fn grace_remaining(&self) -> Option<Duration> {
+        let (Some(grace), Some(since)) = (self.grace, self.over_since) else {
+            return None;
+        };
+        Some(grace.saturating_sub(since.elapsed()))
+    }
+
+    /// Whether either bucket still has unpaid token debt right now.
+    pub(super) fn in_debt(&mut self) -> bool {
+        let check = |bucket: &mut Option<Bucket>| {
+            bucket.as_mut().is_some_and(|b| {
+                b.refill();
+                b.tokens < 0.0
+            })
+        };
+        check(&mut self.messages) || check(&mut self.bytes)
+    }
 }
 
 #[cfg(test)]

@@ -15,8 +15,8 @@ use tokio::{sync::Mutex, time::Instant};
 use tracing::{info, warn};
 
 use crate::{
-    admin::{storage_failed, AdminError, Ban, BanKey, BanKind, NewBan},
-    server::{address_key, AddressRange},
+    admin::{AdminError, Ban, BanKey, BanKind, NewBan, storage_failed},
+    server::{AddressRange, address_key},
 };
 
 pub(crate) fn unix_secs() -> u64 {
@@ -50,7 +50,7 @@ impl ActiveBan {
             BanKind::Address => {
                 return self
                     .range
-                    .is_some_and(|range| client.ip.is_some_and(|ip| range.contains(ip)))
+                    .is_some_and(|range| client.ip.is_some_and(|ip| range.contains(ip)));
             }
         };
         if self.ban.prefix {
@@ -265,6 +265,61 @@ impl Bans {
         Ok(ban)
     }
 
+    /// Puts an automatic ban in force unless an existing unexpired ban with
+    /// the same key already lasts at least as long (including permanent bans).
+    /// Returns `true` if the ban was applied.
+    pub(crate) async fn add_automatic(&self, new: NewBan) -> Result<bool, AdminError> {
+        let (value, range) = checked(&new.key)?;
+        if new.duration == Some(0) {
+            return Err(AdminError::invalid_argument(
+                "`duration` is at least 1 second",
+            ));
+        }
+        let NewBan {
+            key,
+            duration,
+            reason,
+        } = new;
+        let _changes = self.changes.lock().await;
+        let now = unix_secs();
+        let new_expires_at = duration.map(|d| now.saturating_add(u64::from(d)));
+        let stronger_exists = self.active.read().unwrap().iter().any(|existing| {
+            !existing.expired(now)
+                && existing.has_key(key.kind, &value, key.prefix)
+                && match (existing.ban.expires_at, new_expires_at) {
+                    (None, _) => true,
+                    (Some(cur), Some(cand)) => cur >= cand,
+                    (Some(_), None) => false,
+                }
+        });
+        if stronger_exists {
+            return Ok(false);
+        }
+        let ban = ActiveBan {
+            ban: Ban {
+                kind: key.kind,
+                created_at: self
+                    .created_at(key.kind, &value, key.prefix, now)
+                    .unwrap_or(now),
+                value,
+                prefix: key.prefix,
+                reason,
+                expires_at: new_expires_at,
+            },
+            range,
+        };
+        if let Some(store) = &self.store {
+            store
+                .store_ban(&to_stored(&ban.ban))
+                .await
+                .map_err(storage_failed)?;
+        }
+        let mut active = self.active.write().unwrap();
+        active.retain(|b| !b.has_key(ban.ban.kind, &ban.ban.value, ban.ban.prefix));
+        active.push(ban);
+        Ok(true)
+    }
+
     /// Lifts the ban `key` names; `notFound` if none is in force.
     pub(crate) async fn remove(&self, key: &BanKey) -> Result<(), AdminError> {
         let (value, _) = checked(key)?;
@@ -413,11 +468,12 @@ impl FailedLogins {
         let mut ban = NewBan::new(BanKey::new(BanKind::Address, range.clone()));
         ban.duration = Some(seconds as u32);
         ban.reason = Some(reason);
-        match bans.add(ban).await {
-            Ok(_) => warn!(
+        match bans.add_automatic(ban).await {
+            Ok(true) => warn!(
                 "Banned `{}` for {} s after {} failed logins",
                 range, seconds, self.limits.attempts
             ),
+            Ok(false) => {}
             Err(e) => warn!("Failed to ban `{}` after failed logins: {}", range, e),
         }
     }
@@ -503,14 +559,33 @@ mod tests {
         let listed = bans.list();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].value, "192.0.2.7");
-        assert!(listed[0]
-            .reason
-            .as_deref()
-            .unwrap()
-            .starts_with("automatic"));
+        assert!(
+            listed[0]
+                .reason
+                .as_deref()
+                .unwrap()
+                .starts_with("automatic")
+        );
         let expires_in = listed[0].expires_at.unwrap() - unix_secs();
         assert!((299..=300).contains(&expires_in), "{expires_in}");
         assert_eq!(logins.tracked(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_automatic_ban_does_not_downgrade_stronger_admin_ban() {
+        let bans = Bans::load(None).await.unwrap();
+        let ip: IpAddr = "198.51.100.42".parse().unwrap();
+        let mut permanent = NewBan::new(BanKey::new(BanKind::Address, "198.51.100.42"));
+        permanent.reason = Some("manual permanent".into());
+        bans.add(permanent).await.unwrap();
+
+        let logins = throttle(1);
+        logins.failed(ip, &bans).await;
+
+        let listed = bans.list();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].expires_at, None);
+        assert_eq!(listed[0].reason.as_deref(), Some("manual permanent"));
     }
 
     #[tokio::test(start_paused = true)]

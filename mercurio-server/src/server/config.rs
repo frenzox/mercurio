@@ -5,7 +5,7 @@ use std::{path::PathBuf, sync::Arc};
 
 use mercurio_core::qos::QoS;
 #[cfg(unix)]
-use tokio::net::{unix::UCred, UnixListener};
+use tokio::net::{UnixListener, unix::UCred};
 use tokio::{io::DuplexStream, net::TcpListener, sync::mpsc, time::Duration};
 
 use super::AddressRange;
@@ -278,6 +278,42 @@ impl Default for ServerConfig {
     }
 }
 
+impl ServerConfig {
+    /// What makes these broker-wide settings unservable, if anything.
+    pub(super) fn problem(&self) -> Option<ConfigErrorKind> {
+        if self.sys_interval == Some(Duration::ZERO) {
+            return Some(ConfigErrorKind::ZeroLimit("sys_interval"));
+        }
+        if self.plugin_tick_interval.is_zero() {
+            return Some(ConfigErrorKind::ZeroLimit("plugin_tick_interval"));
+        }
+        if self.limits.receive_maximum == 0 {
+            return Some(ConfigErrorKind::ZeroLimit("receive_maximum"));
+        }
+        if self.limits.max_packet_size == 0 {
+            return Some(ConfigErrorKind::ZeroLimit("max_packet_size"));
+        }
+        if self.limits.max_connect_packet_size == 0 {
+            return Some(ConfigErrorKind::ZeroLimit("max_connect_packet_size"));
+        }
+        if self
+            .limits
+            .max_publish_rate
+            .is_some_and(|rate| rate.per_second == 0)
+        {
+            return Some(ConfigErrorKind::ZeroLimit("max_publish_rate"));
+        }
+        if self
+            .limits
+            .max_publish_bytes_rate
+            .is_some_and(|rate| rate.per_second == 0)
+        {
+            return Some(ConfigErrorKind::ZeroLimit("max_publish_bytes_rate"));
+        }
+        None
+    }
+}
+
 setters!(ServerConfig {
     with_auth => auth: AuthConfig,
     with_limits => limits: Limits,
@@ -449,6 +485,21 @@ impl ListenerConfig {
             if mount_point.contains(['+', '#']) {
                 return Some(ConfigErrorKind::MountPointWildcard(mount_point.into()));
             }
+            if mount_point.starts_with('$') || mount_point.contains('\0') {
+                return Some(ConfigErrorKind::InvalidMountPoint(mount_point.into()));
+            }
+        }
+        if self.max_packet_size == Some(0) {
+            return Some(ConfigErrorKind::ZeroLimit("max_packet_size"));
+        }
+        if self.max_connect_packet_size == Some(0) {
+            return Some(ConfigErrorKind::ZeroLimit("max_connect_packet_size"));
+        }
+        if self
+            .max_connection_rate
+            .is_some_and(|rate| rate.per_second == 0)
+        {
+            return Some(ConfigErrorKind::ZeroLimit("max_connection_rate"));
         }
         if self.transport != Transport::WebSocket {
             let websocket_only = [

@@ -5,24 +5,23 @@ use std::{
     io,
     pin::Pin,
     sync::{
-        atomic::{AtomicUsize, Ordering},
         Arc,
+        atomic::{AtomicUsize, Ordering},
     },
-    task::{ready, Context, Poll},
+    task::{Context, Poll, ready},
 };
 
 use bytes::Bytes;
 use futures_util::{Sink, Stream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_tungstenite::{
+    WebSocketStream,
     tungstenite::{
-        self,
+        self, Message,
         handshake::server::{ErrorResponse, Request, Response},
         http::{HeaderValue, StatusCode},
         protocol::WebSocketConfig,
-        Message,
     },
-    WebSocketStream,
 };
 
 const SUBPROTOCOL_HEADER: &str = "Sec-WebSocket-Protocol";
@@ -43,12 +42,14 @@ where
     // The error type is set by tungstenite's handshake callback
     #[allow(clippy::result_large_err)]
     let select_mqtt = |request: &Request, mut response: Response| {
-        if let (Some(allowed), Some(origin)) = (allowed_origins, request.headers().get("Origin")) {
-            let allowed = origin
-                .to_str()
-                .is_ok_and(|origin| allowed.iter().any(|a| a.eq_ignore_ascii_case(origin)));
-            if !allowed {
-                return Err(refusal(StatusCode::FORBIDDEN, "origin not allowed"));
+        if let Some(allowed) = allowed_origins {
+            for origin in request.headers().get_all("Origin") {
+                let ok = origin
+                    .to_str()
+                    .is_ok_and(|origin| allowed.iter().any(|a| a.eq_ignore_ascii_case(origin)));
+                if !ok {
+                    return Err(refusal(StatusCode::FORBIDDEN, "origin not allowed"));
+                }
             }
         }
         let offers_mqtt = request
@@ -209,7 +210,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WebSocketTransport<S> {
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "MQTT over WebSocket must use binary frames",
-                    )))
+                    )));
                 }
                 // The end of the stream
                 Some(Ok(Message::Close(_))) | None => return Poll::Ready(Ok(())),

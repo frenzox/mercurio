@@ -2,9 +2,9 @@
 
 use std::sync::{Arc, RwLock};
 
+use rustls::ServerConfig;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer};
-use rustls::ServerConfig;
 use tokio_rustls::TlsAcceptor;
 
 use crate::error::TlsError;
@@ -253,23 +253,35 @@ fn load_certs(path: &str) -> Result<Vec<CertificateDer<'static>>, TlsError> {
 
 /// Load certificate revocation lists from a PEM file.
 fn load_crls(path: &str) -> Result<Vec<CertificateRevocationListDer<'static>>, TlsError> {
-    CertificateRevocationListDer::pem_file_iter(path)
+    let crls = CertificateRevocationListDer::pem_file_iter(path)
         .and_then(|crls| crls.collect::<Result<Vec<_>, _>>())
         .map_err(|source| TlsError::ReadRevocationLists {
             path: path.to_string(),
             source,
-        })
+        })?;
+
+    if crls.is_empty() {
+        return Err(TlsError::NoRevocationLists {
+            path: path.to_string(),
+        });
+    }
+
+    Ok(crls)
 }
 
-/// The name `part` of a DER certificate gives.
+/// The name `part` of a DER certificate gives. Empty strings are ignored so an
+/// empty CN or subject cannot produce an empty username.
 pub(crate) fn certificate_name(cert: &CertificateDer<'_>, part: CertificateName) -> Option<String> {
     let (_, cert) = x509_parser::parse_x509_certificate(cert).ok()?;
     match part {
         CertificateName::CommonName => {
             let cn = cert.subject().iter_common_name().next()?;
-            cn.as_str().ok().map(str::to_string)
+            cn.as_str()
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
         }
-        CertificateName::Subject => rfc2253(cert.subject()),
+        CertificateName::Subject => rfc2253(cert.subject()).filter(|s| !s.is_empty()),
     }
 }
 
@@ -295,9 +307,10 @@ fn rfc2253(name: &x509_parser::x509::X509Name<'_>) -> Option<String> {
 
 fn escape(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());
+    let last = value.chars().count().saturating_sub(1);
     for (i, c) in value.chars().enumerate() {
         let leading = i == 0 && (c == ' ' || c == '#');
-        let trailing = i == value.chars().count() - 1 && c == ' ';
+        let trailing = i == last && c == ' ';
         if leading || trailing || matches!(c, ',' | '+' | '"' | '\\' | '<' | '>' | ';') {
             escaped.push('\\');
         }

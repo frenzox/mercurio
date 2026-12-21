@@ -8,8 +8,8 @@ use tokio::{
 };
 
 use mercurio_core::{
-    error::Error, protocol::ProtocolVersion, reason::ReasonCode, topic::parse_shared_subscription,
-    Result,
+    Result, error::Error, protocol::ProtocolVersion, reason::ReasonCode,
+    topic::parse_shared_subscription,
 };
 use mercurio_packets::ControlPacket;
 use tracing::warn;
@@ -130,9 +130,25 @@ fn mount(packet: &mut ControlPacket, mount_point: &str) {
         ControlPacket::Connect(connect) => {
             if let Some(will) = &mut connect.payload.will {
                 mounted(&mut will.topic);
+                if let Some(rt) = will
+                    .properties
+                    .as_mut()
+                    .and_then(|p| p.response_topic.as_mut())
+                {
+                    mounted(&mut rt.value);
+                }
             }
         }
-        ControlPacket::Publish(publish) => mounted(&mut publish.topic_name),
+        ControlPacket::Publish(publish) => {
+            mounted(&mut publish.topic_name);
+            if let Some(rt) = publish
+                .properties
+                .as_mut()
+                .and_then(|p| p.response_topic.as_mut())
+            {
+                mounted(&mut rt.value);
+            }
+        }
         ControlPacket::Subscribe(subscribe) => {
             for sub in &mut subscribe.payload {
                 mounted_filter(&mut sub.topic_filter);
@@ -240,20 +256,16 @@ where
                 if self.read_buffer.is_empty() {
                     return Ok(None);
                 } else {
-                    return Err(ReasonCode::NormalDisconnection.into());
+                    return Err(ReasonCode::MalformedPacket.into());
                 }
             }
         }
     }
 
-    /// Sends `packet`. It is encoded before the returned future is first
-    /// polled, so the future holds only the bytes to write, not the packet:
-    /// awaited in a connection's loop, a large future would take room in
-    /// every connection's state.
-    pub fn write_packet(
-        &mut self,
-        mut packet: ControlPacket,
-    ) -> impl std::future::Future<Output = Result<()>> + '_ {
+    /// Encodes `packet` into `self.write_buffer`, returning `false` if the
+    /// packet could not be encoded (for example, a forwarded PUBLISH whose
+    /// properties pushed it past the protocol limit).
+    fn prepare_write(&mut self, mut packet: ControlPacket) -> bool {
         // Clear and reuse the write buffer instead of allocating a new one
         self.write_buffer.clear();
 
@@ -262,6 +274,14 @@ where
         {
             if let Some(topic) = publish.topic_name.strip_prefix(mount_point.as_str()) {
                 publish.topic_name = topic.to_string();
+            }
+            if let Some(props) = &mut publish.properties {
+                if let Some(rt) = &mut props.response_topic {
+                    match rt.value.strip_prefix(mount_point.as_str()) {
+                        Some(rest) if !rest.is_empty() => rt.value = rest.to_string(),
+                        _ => props.response_topic = None,
+                    }
+                }
             }
         }
 
@@ -273,13 +293,36 @@ where
                 "Dropping a {:?} that can't be encoded: {e}",
                 packet.packet_type()
             );
+            self.write_buffer.clear();
+            return false;
         }
         if let (Some(counters), ControlPacket::Publish(_)) = (&self.counters, &packet) {
             if !self.write_buffer.is_empty() {
                 Stats::add(&counters.messages_out);
             }
         }
+        true
+    }
+
+    /// Sends `packet`. It is encoded before the returned future is first
+    /// polled, so the future holds only the bytes to write, not the packet:
+    /// awaited in a connection's loop, a large future would take room in
+    /// every connection's state.
+    pub fn write_packet(
+        &mut self,
+        packet: ControlPacket,
+    ) -> impl std::future::Future<Output = Result<()>> + '_ {
+        self.prepare_write(packet);
         self.send_encoded()
+    }
+
+    /// Like [`Connection::write_packet`], returning `None` if `packet` could
+    /// not be encoded so callers can roll back in-flight tracking and counters.
+    pub(crate) fn try_write_packet(
+        &mut self,
+        packet: ControlPacket,
+    ) -> Option<impl std::future::Future<Output = Result<()>> + '_> {
+        self.prepare_write(packet).then(|| self.send_encoded())
     }
 
     async fn send_encoded(&mut self) -> Result<()> {
