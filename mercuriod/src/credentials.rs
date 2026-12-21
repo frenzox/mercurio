@@ -1,12 +1,19 @@
 //! Credential validation with password hashing support.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use argon2::{Argon2, PasswordHash, PasswordVerifier};
 use mercurio_server::auth::{ScramCredentialStore, StoredCredentials};
 use mercurio_server::plugin::{
-    ready, BoxFuture, ClientInfo, Credentials, Decision, Plugin, PluginKind, PluginStatus,
+    BoxFuture, ClientInfo, Credentials, Decision, Plugin, PluginKind, PluginStatus, ready,
 };
+use subtle::ConstantTimeEq;
+use zeroize::Zeroize;
+
+/// Maximum PBKDF2 iterations accepted in `$7$` hashes (prevents CPU DoS from
+/// malformed or hostile password files).
+const MAX_PBKDF2_ITERATIONS: u32 = 5_000_000;
 
 /// Credential validator for the password file's `username:hash` entries,
 /// where the hash is an Argon2 PHC string, as `mercuriod passwd` writes, or
@@ -14,14 +21,14 @@ use mercurio_server::plugin::{
 /// credentials set along with some of them.
 pub struct HashedCredentialValidator {
     /// Map of username -> password hash.
-    credentials: HashMap<String, String>,
+    credentials: Arc<HashMap<String, String>>,
     scram: HashMap<String, StoredCredentials>,
 }
 
 impl HashedCredentialValidator {
     pub fn new(credentials: HashMap<String, String>) -> Self {
         Self {
-            credentials,
+            credentials: Arc::new(credentials),
             scram: HashMap::new(),
         }
     }
@@ -63,7 +70,7 @@ pub fn hash_new_password(password: &str) -> Result<(String, String), String> {
 /// credentials, such as `mosquitto_passwd` or an older `mercuriod`, leaves
 /// a digest that no longer matches, so the old password stops working.
 fn scram_binding(hash: &str) -> String {
-    use base64::{engine::general_purpose::STANDARD, Engine};
+    use base64::{Engine, engine::general_purpose::STANDARD};
     use sha2::{Digest, Sha256};
 
     STANDARD.encode(Sha256::digest(hash.as_bytes()))
@@ -86,6 +93,7 @@ pub fn scram_credentials(hash: &str, entry: &str) -> Result<Option<StoredCredent
     Ok((binding == scram_binding(hash)).then_some(credentials))
 }
 
+#[cfg(test)]
 impl HashedCredentialValidator {
     fn check(&self, username: &str, password: &[u8]) -> bool {
         let Some(stored) = self.credentials.get(username) else {
@@ -131,16 +139,22 @@ impl Hash {
     /// `$7$<iterations>$<salt>$<hash>` and `$6$<salt>$<hash>`, whose salts
     /// and hashes are base64. The error does not repeat `stored`.
     fn parse(stored: &str) -> Result<Hash, &'static str> {
-        use base64::{engine::general_purpose::STANDARD, Engine};
+        use base64::{Engine, engine::general_purpose::STANDARD};
 
         let fields: Vec<&str> = stored.split('$').collect();
         let (iterations, salt, hash) = match fields[..] {
-            ["", "7", iterations, salt, hash] => match iterations.parse() {
-                Ok(iterations) if iterations > 0 => (Some(iterations), salt, hash),
-                _ => return Err("the iteration count of a `$7$` hash is not a positive number"),
+            ["", "7", iterations, salt, hash] => match iterations.parse::<u32>() {
+                Ok(iterations) if (1..=MAX_PBKDF2_ITERATIONS).contains(&iterations) => {
+                    (Some(iterations), salt, hash)
+                }
+                _ => {
+                    return Err(
+                        "the iteration count of a `$7$` hash must be between 1 and 5000000",
+                    );
+                }
             },
             ["", "7", ..] => {
-                return Err("a `$7$` hash has the form `$7$<iterations>$<salt>$<hash>`")
+                return Err("a `$7$` hash has the form `$7$<iterations>$<salt>$<hash>`");
             }
             ["", "6", salt, hash] => (None, salt, hash),
             ["", "6", ..] => return Err("a `$6$` hash has the form `$6$<salt>$<hash>`"),
@@ -150,13 +164,13 @@ impl Hash {
                         Ok(Hash::Argon2(Box::new(hash)))
                     }
                     _ => Err("the Argon2 hash is malformed"),
-                }
+                };
             }
             _ => {
                 return Err(
                     "not a hash `mercuriod passwd` or `mosquitto_passwd` writes; \
                      plain-text passwords are not accepted",
-                )
+                );
             }
         };
         match (STANDARD.decode(salt), STANDARD.decode(hash)) {
@@ -190,13 +204,26 @@ impl Plugin for HashedCredentialValidator {
         _: &'a ClientInfo,
         credentials: &'a Credentials<'a>,
     ) -> BoxFuture<'a, Decision> {
-        // Hashes take tens of milliseconds of CPU; keep them off the runtime
-        let (username, password) = (
-            credentials.username.to_string(),
-            credentials.password.to_vec(),
-        );
+        // Hashes take tens of milliseconds of CPU; run on the blocking pool
+        // so `plugin_timeout` can interrupt long stalls and worker threads stay free.
+        let creds = Arc::clone(&self.credentials);
+        let username = credentials.username.to_string();
+        let mut password = credentials.password.to_vec();
         Box::pin(async move {
-            let valid = tokio::task::block_in_place(|| self.check(&username, &password));
+            let valid = tokio::task::spawn_blocking(move || {
+                let stored = creds.get(&username);
+                let ok = match stored {
+                    Some(stored) => verify(stored, &password),
+                    None => {
+                        let _ = Argon2::default().verify_password(&password, &unknown_user_hash());
+                        false
+                    }
+                };
+                password.zeroize();
+                ok
+            })
+            .await
+            .unwrap_or(false);
             if valid {
                 Decision::Allow
             } else {
@@ -215,7 +242,7 @@ fn mosquitto_hash_matches(
 ) -> bool {
     use sha2::{Digest, Sha512};
 
-    let hash: Vec<u8> = match iterations {
+    let mut hash: Vec<u8> = match iterations {
         Some(iterations) => {
             let mut hash = [0u8; 64];
             pbkdf2::pbkdf2_hmac::<Sha512>(password, salt, iterations, &mut hash);
@@ -227,13 +254,9 @@ fn mosquitto_hash_matches(
             .finalize()
             .to_vec(),
     };
-    constant_time_eq(&hash, expected)
-}
-
-/// Compares in time independent of where the two differ, so timing tells
-/// nothing about the secret.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0, |d, (a, b)| d | (a ^ b)) == 0
+    let matches = bool::from(hash.as_slice().ct_eq(expected));
+    hash.zeroize();
+    matches
 }
 
 /// An argon2 hash of a password no one has, checked for unknown users.

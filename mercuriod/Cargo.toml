@@ -42,6 +42,8 @@ bytes = { workspace = true, features = ["std"] }
 sha2.workspace = true
 base64.workspace = true
 pbkdf2.workspace = true
+subtle = "2.6"
+zeroize = "1.9"
 ureq = { version = "3.5.1", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 rustls.workspace = true
 socket2.workspace = true

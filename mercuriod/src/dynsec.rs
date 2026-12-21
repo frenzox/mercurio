@@ -10,23 +10,31 @@
 use std::{
     collections::BTreeSet,
     path::Path,
-    sync::{Mutex, OnceLock, RwLock},
+    sync::{
+        Arc, Mutex, OnceLock, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use argon2::{Argon2, PasswordVerifier};
 use bytes::Bytes;
-use mercurio_core::topic::{filter_covers, topic_matches_filter};
-use mercurio_server::admin::{Admin, ClientQuery, DisconnectOptions, Paging, SessionKey, MAX_PAGE};
+use mercurio_core::topic::{filter_covers, topic_matches_filter, validate_subscribe_filter};
+use mercurio_server::admin::{Admin, ClientQuery, DisconnectOptions, MAX_PAGE, Paging, SessionKey};
 use mercurio_server::auth::{ScramCredentialStore, StoredCredentials};
 use mercurio_server::plugin::{
-    ready, Access, BoxFuture, ClientInfo, Credentials, Decision, Plugin, PluginKind, PluginStatus,
+    Access, BoxFuture, ClientInfo, Credentials, Decision, Plugin, PluginKind, PluginStatus, ready,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tracing::error;
+use zeroize::Zeroize;
 
 use crate::credentials::{self, unknown_user_hash};
 use crate::reload::Reload;
+
+/// Maximum commands accepted in a single `$CONTROL/dynamic-security/v1` batch,
+/// matching `$CONTROL/broker/v1`.
+const MAX_COMMANDS: usize = 100;
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -412,6 +420,29 @@ impl Data {
                 }
             }
             "setAnonymousGroup" => affected.anonymous = true,
+            "setDefaultACLAccess" => {
+                if let Some(acls) = args.get("acls").and_then(Value::as_array) {
+                    let tightened = acls.iter().any(|acl| {
+                        let allow = acl.get("allow").and_then(Value::as_bool);
+                        match (acl.get("acltype").and_then(Value::as_str), allow) {
+                            (Some("publishClientSend"), Some(false)) => {
+                                self.default_acl_access.publish_client_send
+                            }
+                            (Some("publishClientReceive"), Some(false)) => {
+                                self.default_acl_access.publish_client_receive
+                            }
+                            (Some("subscribe"), Some(false)) => self.default_acl_access.subscribe,
+                            _ => false,
+                        }
+                    });
+                    if tightened {
+                        affected.anonymous = true;
+                        affected
+                            .users
+                            .extend(self.clients.iter().map(|c| c.username.clone()));
+                    }
+                }
+            }
             _ => {}
         }
         affected
@@ -438,6 +469,9 @@ impl Data {
         match command {
             "createClient" => {
                 let username = text("username")?;
+                if username.is_empty() {
+                    return Err("Username cannot be empty".to_string());
+                }
                 if self.clients.iter().any(|c| c.username == username) {
                     return Err("Client already exists".to_string());
                 }
@@ -576,14 +610,21 @@ impl Data {
             }
             "createRole" => {
                 let rolename = text("rolename")?;
+                if rolename.is_empty() {
+                    return Err("Rolename cannot be empty".to_string());
+                }
                 if self.roles.iter().any(|r| r.rolename == rolename) {
                     return Err("Role already exists".to_string());
                 }
-                let acls = match args.get("acls") {
+                let acls: Vec<Acl> = match args.get("acls") {
                     Some(acls) => serde_json::from_value(acls.clone())
                         .map_err(|e| format!("Invalid acls: {e}"))?,
                     None => Vec::new(),
                 };
+                for acl in &acls {
+                    validate_subscribe_filter(&acl.topic)
+                        .map_err(|e| format!("Invalid ACL topic `{}`: {e}", acl.topic))?;
+                }
                 let mut role = Role {
                     rolename,
                     description: Description::default().modified(args)?,
@@ -607,6 +648,9 @@ impl Data {
             }
             "createGroup" => {
                 let groupname = text("groupname")?;
+                if groupname.is_empty() {
+                    return Err("Groupname cannot be empty".to_string());
+                }
                 if self.groups.iter().any(|g| g.groupname == groupname) {
                     return Err("Group already exists".to_string());
                 }
@@ -738,6 +782,8 @@ impl Data {
             "addRoleACL" => {
                 let acl: Acl = serde_json::from_value(args.clone())
                     .map_err(|e| format!("Invalid ACL: {e}"))?;
+                validate_subscribe_filter(&acl.topic)
+                    .map_err(|e| format!("Invalid ACL topic `{}`: {e}", acl.topic))?;
                 let role = self.role(&text("rolename")?)?;
                 role.acls
                     .retain(|a| !(a.acltype == acl.acltype && a.topic == acl.topic));
@@ -769,6 +815,8 @@ impl Data {
                         // addRoleACL keeps
                         let mut acls: Vec<Acl> = Vec::new();
                         for acl in listed {
+                            validate_subscribe_filter(&acl.topic)
+                                .map_err(|e| format!("Invalid ACL topic `{}`: {e}", acl.topic))?;
                             acls.retain(|a| !(a.acltype == acl.acltype && a.topic == acl.topic));
                             acls.push(acl);
                         }
@@ -919,12 +967,12 @@ impl Affected {
 
 /// The dynamic security state, checking passwords and topic access.
 pub struct DynamicSecurity {
-    path: String,
-    data: RwLock<Data>,
+    path: Arc<str>,
+    data: Arc<RwLock<Data>>,
     /// Held while a batch or a reload runs, so concurrent batches don't
     /// overwrite each other's changes or the temporary file, and a reload
     /// doesn't land between a batch's copy of the state and its save
-    commands: Mutex<()>,
+    commands: Arc<Mutex<()>>,
     /// Disconnects the clients a change affects, once the broker runs
     admin: OnceLock<Admin>,
 }
@@ -932,9 +980,9 @@ pub struct DynamicSecurity {
 impl DynamicSecurity {
     pub fn load(path: &str) -> Result<Self, String> {
         Ok(Self {
-            path: path.to_string(),
-            data: RwLock::new(read(path)?),
-            commands: Mutex::new(()),
+            path: Arc::from(path),
+            data: Arc::new(RwLock::new(read(path)?)),
+            commands: Arc::new(Mutex::new(())),
             admin: OnceLock::new(),
         })
     }
@@ -1018,65 +1066,81 @@ impl DynamicSecurity {
     /// response batch with the clients the changes concern. The file is
     /// saved once if any command changed the state; if saving fails, the
     /// changes are undone.
+    #[cfg(test)]
     fn handle(&self, request: &[u8]) -> (Value, Affected) {
-        let request: Value = match serde_json::from_slice(request) {
-            Ok(request) => request,
-            Err(e) => {
-                let error = format!("Invalid JSON: {e}");
-                return (
-                    json!({ "responses": [{ "error": error }] }),
-                    Affected::default(),
-                );
-            }
-        };
-        let commands = request
-            .get("commands")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-
-        // Applied to a copy, so hashing passwords doesn't hold the lock every
-        // authorization takes; batches are serialized so nothing else changes
-        // the state in between
-        let _batch = self.commands.lock().unwrap_or_else(|e| e.into_inner());
-        let mut data = self.data.read().unwrap().clone();
-        let mut changed = false;
-        let mut affected = Affected::default();
-        let mut responses = Vec::new();
-        for args in &commands {
-            let command = args.get("command").and_then(Value::as_str).unwrap_or("");
-            let mut response = json!({ "command": command });
-            // Before applying it: a deleted role or group no longer names
-            // its holders
-            let concerned = data.affected_by(command, args);
-            match data.apply(command, args) {
-                Ok((reply, change)) => {
-                    changed |= change;
-                    affected.users.extend(concerned.users);
-                    affected.anonymous |= concerned.anonymous;
-                    if let Some(reply) = reply {
-                        response["data"] = reply;
-                    }
-                }
-                Err(e) => response["error"] = Value::String(e),
-            }
-            if let Some(correlation) = args.get("correlationData") {
-                response["correlationData"] = correlation.clone();
-            }
-            responses.push(response);
-        }
-        if changed {
-            match write(&self.path, &data) {
-                Ok(()) => *self.data.write().unwrap() = data,
-                Err(e) => {
-                    error!("Dynamic security: {e}");
-                    responses = vec![json!({ "error": "Failed to save the changes" })];
-                    affected = Affected::default();
-                }
-            }
-        }
-        (json!({ "responses": responses }), affected)
+        handle_batch(&self.path, &self.data, &self.commands, request)
     }
+}
+
+fn handle_batch(
+    path: &str,
+    data_lock: &RwLock<Data>,
+    commands_lock: &Mutex<()>,
+    request: &[u8],
+) -> (Value, Affected) {
+    let request: Value = match serde_json::from_slice(request) {
+        Ok(request) => request,
+        Err(e) => {
+            let error = format!("Invalid JSON: {e}");
+            return (
+                json!({ "responses": [{ "error": error }] }),
+                Affected::default(),
+            );
+        }
+    };
+    let commands = request
+        .get("commands")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if commands.len() > MAX_COMMANDS {
+        return (
+            json!({ "responses": [{ "error": format!("Too many commands in one batch (maximum {MAX_COMMANDS})") }] }),
+            Affected::default(),
+        );
+    }
+
+    // Applied to a copy, so hashing passwords doesn't hold the lock every
+    // authorization takes; batches are serialized so nothing else changes
+    // the state in between
+    let _batch = commands_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut data = data_lock.read().unwrap().clone();
+    let mut changed = false;
+    let mut affected = Affected::default();
+    let mut responses = Vec::new();
+    for args in &commands {
+        let command = args.get("command").and_then(Value::as_str).unwrap_or("");
+        let mut response = json!({ "command": command });
+        // Before applying it: a deleted role or group no longer names
+        // its holders
+        let concerned = data.affected_by(command, args);
+        match data.apply(command, args) {
+            Ok((reply, change)) => {
+                changed |= change;
+                affected.users.extend(concerned.users);
+                affected.anonymous |= concerned.anonymous;
+                if let Some(reply) = reply {
+                    response["data"] = reply;
+                }
+            }
+            Err(e) => response["error"] = Value::String(e),
+        }
+        if let Some(correlation) = args.get("correlationData") {
+            response["correlationData"] = correlation.clone();
+        }
+        responses.push(response);
+    }
+    if changed {
+        match write(path, &data, false) {
+            Ok(()) => *data_lock.write().unwrap() = data,
+            Err(e) => {
+                error!("Dynamic security: {e}");
+                responses = vec![json!({ "error": "Failed to save the changes" })];
+                affected = Affected::default();
+            }
+        }
+    }
+    (json!({ "responses": responses }), affected)
 }
 
 /// Disconnects the connected clients `affected` names, with Administrative
@@ -1119,19 +1183,20 @@ fn read(path: &str) -> Result<Data, String> {
         .map_err(|e| format!("Failed to read dynamic security file {path}: {e}"))?;
     let mut data: Data = serde_json::from_str(&contents).map_err(|e| {
         // serde_json quotes the offending value, which can be a hash or a
-        // salt, and the returned text reaches admin clients
-        error!("Invalid dynamic security file {path}: {e}");
+        // salt; avoid logging or returning raw values.
         let category = match e.classify() {
             serde_json::error::Category::Io => "io",
             serde_json::error::Category::Syntax => "syntax",
             serde_json::error::Category::Data => "data",
             serde_json::error::Category::Eof => "eof",
         };
-        format!(
+        let message = format!(
             "Invalid dynamic security file {path}: {category} error at line {} column {}",
             e.line(),
             e.column()
-        )
+        );
+        error!("{message}");
+        message
     })?;
     data.order();
     Ok(data)
@@ -1141,34 +1206,40 @@ fn read(path: &str) -> Result<Data, String> {
 /// new contents reach the disk before the rename, and the rename before
 /// returning: after a power loss the file is the old one or the new one,
 /// never empty, and it is the only copy.
-fn write(path: &str, data: &Data) -> Result<(), String> {
-    let temporary = format!("{path}.new");
+fn write(path: &str, data: &Data, adopt_dir_owner: bool) -> Result<(), String> {
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let seq = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+    let temporary = format!("{path}.{}.{seq:x}.tmp", std::process::id());
     let contents = serde_json::to_string_pretty(data).expect("serializable");
-    // A leftover from a crash would keep its own permissions
-    let _ = std::fs::remove_file(&temporary);
-    let mut file = std::fs::OpenOptions::new();
-    file.write(true).create(true).truncate(true);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
     // It holds password hashes: for the broker's user only
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut file, 0o600);
-    file.open(&temporary)
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let result = options
+        .open(&temporary)
         .and_then(|mut file| {
+            #[cfg(unix)]
+            if adopt_dir_owner {
+                give_fd_to_directory_owner(&file, path)?;
+            }
+            #[cfg(not(unix))]
+            let _ = adopt_dir_owner;
             std::io::Write::write_all(&mut file, contents.as_bytes())?;
             file.sync_all()
         })
         .and_then(|()| std::fs::rename(&temporary, path))
-        .and_then(|()| sync_directory(path))
-        .map_err(|e| format!("Failed to write {path}: {e}"))
+        .and_then(|()| sync_directory(path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result.map_err(|e| format!("Failed to write {path}: {e}"))
 }
 
 /// Writes `data` to a new file at `path`, given to the owner of its
-/// directory when [`adopted_owner`] says so.
+/// directory before it becomes visible when [`adopted_owner`] says so.
 fn create(path: &str, data: &Data) -> Result<(), String> {
-    write(path, data)?;
-    #[cfg(unix)]
-    give_to_directory_owner(path)
-        .map_err(|e| format!("Failed to give {path} to its directory's owner: {e}"))?;
-    Ok(())
+    write(path, data, true)
 }
 
 /// The state a mosquitto `dynamic-security.json` describes, with what
@@ -1437,16 +1508,23 @@ fn sync_directory(path: &str) -> std::io::Result<()> {
     std::fs::File::open(directory_of(path))?.sync_all()
 }
 
-/// Gives the file at `path` to the owner and group of its directory, when
-/// [`adopted_owner`] says so.
+/// Gives an open temporary file to the owner and group of `target`'s directory
+/// via `fchown` before it is renamed into place.
 #[cfg(unix)]
-fn give_to_directory_owner(path: &str) -> std::io::Result<()> {
+fn give_fd_to_directory_owner(file: &std::fs::File, target: &str) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
     use std::os::unix::fs::MetadataExt;
 
-    let file = std::fs::metadata(path)?;
-    let directory = std::fs::metadata(directory_of(path))?;
-    match adopted_owner(file.uid(), (directory.uid(), directory.gid())) {
-        Some((uid, gid)) => std::os::unix::fs::chown(path, Some(uid), Some(gid)),
+    let meta = file.metadata()?;
+    let directory = std::fs::metadata(directory_of(target))?;
+    match adopted_owner(meta.uid(), (directory.uid(), directory.gid())) {
+        Some((uid, gid)) => {
+            // SAFETY: `file` owns a valid open descriptor.
+            if unsafe { libc::fchown(file.as_raw_fd(), uid, gid) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        }
         None => Ok(()),
     }
 }
@@ -1467,6 +1545,7 @@ fn sync_directory(_: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 impl DynamicSecurity {
     /// Whether `username` may log in with `password` as `client_id`; an
     /// empty `client_id` is one the broker is to assign.
@@ -1550,11 +1629,21 @@ impl Plugin for DynamicSecurity {
         if path != "v1" {
             return ready(None);
         }
+        let file_path = Arc::clone(&self.path);
+        let data = Arc::clone(&self.data);
+        let commands = Arc::clone(&self.commands);
+        let admin = self.admin.get().cloned();
         Box::pin(async move {
-            // Hashing passwords takes a while; keep it off the runtime
-            let (response, affected) = tokio::task::block_in_place(|| self.handle(&payload));
+            // Hashing passwords and persisting state take a while; run on the
+            // blocking pool so Tokio workers stay free and `plugin_timeout` works.
+            let Ok((response, affected)) = tokio::task::spawn_blocking(move || {
+                handle_batch(&file_path, &data, &commands, &payload)
+            })
+            .await
+            else {
+                return None;
+            };
             // Apart, so a long list of sessions doesn't hold the answer up
-            let admin = self.admin.get().cloned();
             if let Some(admin) = admin.filter(|_| !affected.is_empty()) {
                 tokio::spawn(disconnect(admin, affected));
             }
@@ -1567,15 +1656,41 @@ impl Plugin for DynamicSecurity {
         client: &'a ClientInfo,
         credentials: &'a Credentials<'a>,
     ) -> BoxFuture<'a, Decision> {
-        // Hashes take tens of milliseconds of CPU; keep them off the runtime
-        let (username, password) = (
-            credentials.username.to_string(),
-            credentials.password.to_vec(),
-        );
+        // Hashes take tens of milliseconds of CPU; run on the blocking pool
+        // so `plugin_timeout` works and Tokio workers stay free.
+        let data = Arc::clone(&self.data);
+        let username = credentials.username.to_string();
+        let mut password = credentials.password.to_vec();
+        let client_id = client.client_id.clone();
         Box::pin(async move {
-            let valid = tokio::task::block_in_place(|| {
-                self.check_password(&username, &password, &client.client_id)
-            });
+            let valid = tokio::task::spawn_blocking(move || {
+                let (hash, bound) = {
+                    let data = data.read().unwrap();
+                    let client = data.clients.iter().find(|c| c.username == username);
+                    match client.filter(|c| !c.disabled) {
+                        Some(Client {
+                            password: Some(hash),
+                            clientid,
+                            ..
+                        }) => (Some(hash.clone()), clientid.clone()),
+                        _ => (None, None),
+                    }
+                };
+                let ok = match hash {
+                    Some(hash) => {
+                        credentials::verify(&hash, &password)
+                            && bound.is_none_or(|bound| bound == client_id)
+                    }
+                    None => {
+                        let _ = Argon2::default().verify_password(&password, &unknown_user_hash());
+                        false
+                    }
+                };
+                password.zeroize();
+                ok
+            })
+            .await
+            .unwrap_or(false);
             if valid {
                 Decision::Allow
             } else {
@@ -1655,10 +1770,12 @@ mod tests {
             .await
             .expect("an answer");
         assert!(String::from_utf8_lossy(&answer).contains("listClients"));
-        assert!(security
-            .on_control(&ClientInfo::new("c", None), "v2", Bytes::new())
-            .await
-            .is_none());
+        assert!(
+            security
+                .on_control(&ClientInfo::new("c", None), "v2", Bytes::new())
+                .await
+                .is_none()
+        );
         let _ = std::fs::remove_file(path);
     }
 
@@ -2729,10 +2846,12 @@ mod tests {
         // The keys survive saving and loading
         fixture.run_ok(json!([{ "command": "enableClient", "username": "c" }]));
         let reloaded = DynamicSecurity::load(&fixture.path).unwrap();
-        assert!(reloaded
-            .scram_credentials(&ClientInfo::new("dev1", None), "c")
-            .await
-            .is_some());
+        assert!(
+            reloaded
+                .scram_credentials(&ClientInfo::new("dev1", None), "c")
+                .await
+                .is_some()
+        );
     }
 
     #[test]
