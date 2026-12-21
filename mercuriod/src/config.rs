@@ -418,18 +418,19 @@ pub fn redacted_url(url: &str) -> Cow<'_, str> {
     let Some((scheme, rest)) = url.split_once("://") else {
         return url.into();
     };
-    let (user_info, host_and_tail) = if matches!(scheme, "postgres" | "postgresql") {
-        let Some(split) = rest.split_once('@') else {
-            return url.into();
+    let (user_info, host_and_tail) =
+        if scheme.eq_ignore_ascii_case("postgres") || scheme.eq_ignore_ascii_case("postgresql") {
+            let Some(split) = rest.split_once('@') else {
+                return url.into();
+            };
+            split
+        } else {
+            let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+            let Some((user_info, host)) = authority.rsplit_once('@') else {
+                return url.into();
+            };
+            (user_info, &rest[authority.len() - host.len()..])
         };
-        split
-    } else {
-        let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
-        let Some((user_info, host)) = authority.rsplit_once('@') else {
-            return url.into();
-        };
-        (user_info, &rest[authority.len() - host.len()..])
-    };
     let Some((user, _)) = user_info.split_once(':') else {
         return url.into();
     };
@@ -456,13 +457,16 @@ pub fn redacted_http_url(url: &str) -> Cow<'_, str> {
 
 /// The names of the broker's own plugins, which `$CONTROL/<name>/...`
 /// topics and logs already use.
-const BUILT_IN_PLUGINS: [&str; 6] = [
+const BUILT_IN_PLUGINS: [&str; 9] = [
+    "broker",
     "dynamic-security",
     "password-file",
     "http-auth",
     "acl-file",
     "plain",
     "credentials",
+    "jwt",
+    "scram-sha-256",
 ];
 
 fn default_plugin_memory_mb() -> usize {
@@ -754,10 +758,22 @@ fn read_table(path: &Path) -> Result<toml::Table, Box<dyn std::error::Error>> {
 }
 
 fn merge(into: &mut toml::Table, from: toml::Table) {
+    merge_table(into, from, true);
+}
+
+fn merge_table(into: &mut toml::Table, from: toml::Table, root: bool) {
     for (key, value) in from {
+        // Only top-level table arrays (`[[listeners]]`, `[[bridges]]`,
+        // `[[plugins]]`) append across `include_dir` files; scalar arrays such
+        // as `algorithms`, `clientid_prefixes`, or `allowed_origins` replace.
+        let append_array = root && matches!(key.as_str(), "listeners" | "bridges" | "plugins");
         match (into.get_mut(&key), value) {
-            (Some(toml::Value::Table(into)), toml::Value::Table(from)) => merge(into, from),
-            (Some(toml::Value::Array(into)), toml::Value::Array(from)) => into.extend(from),
+            (Some(toml::Value::Table(into)), toml::Value::Table(from)) => {
+                merge_table(into, from, false);
+            }
+            (Some(toml::Value::Array(into)), toml::Value::Array(from)) if append_array => {
+                into.extend(from);
+            }
             (_, value) => {
                 into.insert(key, value);
             }
@@ -1234,7 +1250,7 @@ impl TlsServerConfig {
             (true, false) => Some(CertificateName::CommonName),
             (false, true) => Some(CertificateName::Subject),
             (true, true) => {
-                return Err("Set identity_as_username or subject_as_username, not both".to_string())
+                return Err("Set identity_as_username or subject_as_username, not both".to_string());
             }
         };
         Ok(Some(tls))
@@ -1660,7 +1676,7 @@ mod tests {
 
     use serde::Deserialize;
 
-    use super::{redacted_http_url, redacted_url, AdminConfig, Config, Protocol, StorageConfig};
+    use super::{AdminConfig, Config, Protocol, StorageConfig, redacted_http_url, redacted_url};
 
     #[test]
     fn test_tls_acceptor_builds_with_every_dependency_linked() {
@@ -1774,11 +1790,13 @@ mod tests {
         ])
         .unwrap_err();
         assert!(error.contains("`edge`"), "{error}");
-        assert!(check(&[
-            "name = \"a\"",
-            "name = \"b\"\nclient_id = \"mercurio-bridge-a\""
-        ])
-        .is_err());
+        assert!(
+            check(&[
+                "name = \"a\"",
+                "name = \"b\"\nclient_id = \"mercurio-bridge-a\""
+            ])
+            .is_err()
+        );
 
         // Not a single level of the state topic
         for invalid in [
@@ -1800,10 +1818,10 @@ mod tests {
         // Half a client certificate
         assert!(check(&["name = \"a\"\n[bridges.tls]\ncert_path = \"c.pem\""]).is_err());
         assert!(check(&["name = \"a\"\n[bridges.tls]\nkey_path = \"k.pem\""]).is_err());
-        assert!(check(&[
-            "name = \"a\"\n[bridges.tls]\ncert_path = \"c.pem\"\nkey_path = \"k.pem\""
-        ])
-        .is_ok());
+        assert!(
+            check(&["name = \"a\"\n[bridges.tls]\ncert_path = \"c.pem\"\nkey_path = \"k.pem\""])
+                .is_ok()
+        );
     }
 
     #[test]
@@ -1855,7 +1873,9 @@ mod tests {
         let duplicate =
             config("[[plugins]]\npath = \"a/deny.wasm\"\n[[plugins]]\npath = \"b/deny.wasm\"\n");
         assert!(duplicate.check().unwrap_err().contains("`deny`"));
-        let unknown = config("[[plugins]]\npath = \"deny.wasm\"\n[[listeners]]\nport = 1884\nplugins = [\"audit\"]\n");
+        let unknown = config(
+            "[[plugins]]\npath = \"deny.wasm\"\n[[listeners]]\nport = 1884\nplugins = [\"audit\"]\n",
+        );
         assert!(unknown.check().unwrap_err().contains("`audit`"));
     }
 
@@ -2142,12 +2162,18 @@ mod tests {
     fn test_timeouts_longer_than_plugin_timeout_are_refused() {
         let check = |toml: &str| toml::from_str::<Config>(toml).unwrap().check();
         for (toml, key) in [
-            ("[auth.http]\nacl_url = \"http://h/acl\"\ntimeout_seconds = 10\n", "timeout_seconds"),
+            (
+                "[auth.http]\nacl_url = \"http://h/acl\"\ntimeout_seconds = 10\n",
+                "timeout_seconds",
+            ),
             (
                 "[[listeners]]\nport = 1884\n[listeners.auth.http]\nacl_url = \"http://h/acl\"\ntimeout_seconds = 6\n",
                 "timeout_seconds",
             ),
-            ("[[plugins]]\npath = \"a.wasm\"\ntimeout_ms = 5001\n", "timeout_ms"),
+            (
+                "[[plugins]]\npath = \"a.wasm\"\ntimeout_ms = 5001\n",
+                "timeout_ms",
+            ),
         ] {
             let error = check(toml).unwrap_err();
             assert!(
@@ -2315,10 +2341,12 @@ mod tests {
         assert!(config.listeners.iter().any(|l| l.auth.is_some()));
         assert!(config.listeners.iter().any(|l| l.health && l.metrics));
         assert!(config.bridges.iter().any(|b| !b.topics.is_empty()));
-        assert!(config
-            .bridges
-            .iter()
-            .any(|b| b.notification_topic.is_some()));
+        assert!(
+            config
+                .bridges
+                .iter()
+                .any(|b| b.notification_topic.is_some())
+        );
 
         let storage = storage.as_table().unwrap();
         for (backend, keys) in [
