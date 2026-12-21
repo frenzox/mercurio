@@ -18,10 +18,10 @@ use mercurio_server::server::{
 };
 use mercurio_server::tls::Tls;
 use mercurio_storage::{
+    MqttStore,
     memory::MemoryStore,
     postgres::{DatabaseLock, PostgresStore},
     sqlite::SqliteStore,
-    MqttStore,
 };
 use tokio::{net::TcpListener, signal};
 use tracing::{error, info};
@@ -221,7 +221,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         dynsec,
         jwt,
         listeners: prepared_listeners,
-        reloadable,
+        mut reloadable,
         bridges,
     } = prepare(&config, &connector, true).await?;
 
@@ -254,7 +254,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 None => {
                     return Err("Another broker is using the database; set \
                          `standby = true` in [storage] to stand by for it"
-                        .into())
+                        .into());
                 }
             };
             let (store, lock) = held;
@@ -308,8 +308,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         value.http_dir = config.server.http_dir.clone().map(Into::into);
         listeners.push(value);
     }
+    #[cfg(target_os = "linux")]
+    let mut socket_guards: Vec<admin_socket::SocketGuard> = Vec::new();
     for (extra, prepared) in config.listeners.iter().zip(prepared_listeners) {
-        let (listener, addr) = bind_listener(extra).await?;
+        let (listener, addr, guard) = bind_listener(extra).await?;
+        #[cfg(target_os = "linux")]
+        if let Some(guard) = guard {
+            socket_guards.push(guard);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = guard;
         info!(
             "Serving {:?}{} on {}",
             extra.protocol,
@@ -342,8 +350,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     #[cfg(target_os = "linux")]
-    let admin =
+    let _admin =
         admin_socket::open(&config.admin.clone().unwrap_or_default())?.map(|(listener, socket)| {
+            reloadable.push(socket.reloader());
             listeners.push(listener);
             socket
         });
@@ -412,18 +421,19 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             serve(builder.storage(storage), &commands, dynsec, jwt, shutdown).await
         }
     };
-    // Removed now, as exiting skips destructors
     #[cfg(target_os = "linux")]
-    drop(admin);
+    drop(socket_guards);
+    #[cfg(target_os = "linux")]
+    drop(_admin);
 
-    // A non-zero status tells service managers the broker failed to start
+    // Return an error rather than calling std::process::exit so destructors run cleanly
     if let Err(e) = result {
         error!("Failed to start the broker: {}", e);
-        std::process::exit(1);
+        return Err(format!("Failed to start the broker: {e}").into());
     }
 
     if database_lock.as_ref().is_some_and(DatabaseLock::is_lost) {
-        std::process::exit(1);
+        return Err("Lost hold of the PostgreSQL database lock".into());
     }
 
     info!("Mercurio MQTT broker stopped");
@@ -630,22 +640,30 @@ async fn bind_tcp(addr: &str, interface: Option<&str>) -> Result<TcpListener, St
     TcpListener::from_std(socket.into()).map_err(failed)
 }
 
-/// Binds an extra listener, returning it with its address for logs.
-async fn bind_listener(listener: &config::ListenerConfig) -> Result<(Socket, String), String> {
+/// Binds an extra listener, returning it with its address for logs and an
+/// optional Unix socket cleanup guard.
+#[cfg(target_os = "linux")]
+type ListenerGuard = Option<admin_socket::SocketGuard>;
+#[cfg(not(target_os = "linux"))]
+type ListenerGuard = Option<()>;
+
+async fn bind_listener(
+    listener: &config::ListenerConfig,
+) -> Result<(Socket, String, ListenerGuard), String> {
     match (listener.port, &listener.path) {
         (Some(port), None) => {
             let addr = address(&listener.host, port);
             let socket = bind_tcp(&addr, listener.bind_interface.as_deref()).await?;
-            Ok((socket.into(), addr))
+            Ok((socket.into(), addr, None))
         }
         #[cfg(target_os = "linux")]
         (None, Some(path)) => {
-            let socket = admin_socket::bind_listener(
+            let (socket, guard) = admin_socket::bind_listener(
                 std::path::Path::new(path),
                 listener.socket_mode()?,
                 listener.group.as_deref(),
             )?;
-            Ok((socket.into(), path.clone()))
+            Ok((socket.into(), path.clone(), Some(guard)))
         }
         #[cfg(all(unix, not(target_os = "linux")))]
         (None, Some(path)) => {
@@ -661,7 +679,7 @@ async fn bind_listener(listener: &config::ListenerConfig) -> Result<(Socket, Str
             }
             let socket = tokio::net::UnixListener::bind(path)
                 .map_err(|e| format!("Failed to listen on {}: {}", path, e))?;
-            Ok((socket.into(), path.clone()))
+            Ok((socket.into(), path.clone(), None))
         }
         _ => Err("Each [[listeners]] entry needs either `port` or `path`".to_string()),
     }
@@ -725,14 +743,22 @@ fn load_scram_secret(path: &str, create: bool) -> Result<Option<[u8; 32]>, Strin
     }
     let mut secret = [0u8; 32];
     getrandom::fill(&mut secret).map_err(|e| format!("no random bytes for {path}: {e}"))?;
+    let temp = format!("{path}.{}.tmp", std::process::id());
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options
-        .open(path)
-        .and_then(|mut file| file.write_all(&secret))
-        .map_err(|e| format!("{path}: {e}"))?;
+    let written = options
+        .open(&temp)
+        .and_then(|mut file| {
+            file.write_all(&secret)?;
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&temp, path));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!("{path}: {e}"));
+    }
     Ok(Some(secret))
 }
 
@@ -816,7 +842,8 @@ fn build_auth(
 
     let mut plugins: Vec<Arc<dyn Plugin>> = Vec::new();
     if let Some(settings) = &config.jwt {
-        let auth = Arc::new(JwtAuth::from_config(settings)?);
+        // `--check` sets `create_files = false`; avoid live network JWKS fetches during validation
+        let auth = Arc::new(JwtAuth::from_config_with_fetch(settings, create_files)?);
         if auth.has_key_file() {
             reloadable.push(auth.clone());
         }
@@ -923,7 +950,8 @@ async fn load_plugins(
 async fn reload_on_sighup(mut hangup: signal::unix::Signal, files: Arc<[Arc<dyn Reload>]>) {
     while hangup.recv().await.is_some() {
         info!("Received SIGHUP, reloading");
-        reload::reload_all(&files);
+        let files = Arc::clone(&files);
+        let _ = tokio::task::spawn_blocking(move || reload::reload_all(&files)).await;
     }
 }
 
@@ -1232,7 +1260,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_scram_logs_in_against_the_password_file() {
-        use crate::password_file::{write_users, User};
+        use crate::password_file::{User, write_users};
 
         let path = std::env::temp_dir().join(format!("mercuriod-scram-{}", std::process::id()));
         let path = path.to_str().unwrap();

@@ -10,34 +10,86 @@ use std::{
         unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     },
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, RwLock},
 };
 
 use mercurio_server::server::{ListenerConfig, Transport};
-use tokio::net::{unix::UCred, UnixListener};
+use tokio::net::{UnixListener, unix::UCred};
 use tracing::{info, warn};
 
 use crate::config::AdminConfig;
+use crate::reload::Reload;
 
 /// Largest buffer offered to `getgrnam_r` and `getpwnam_r`, for groups with
 /// very many members.
 const MAX_LOOKUP_BUFFER: usize = 1 << 20;
 
-/// The admin socket's file, removed when this is dropped unless another
-/// socket took its place meanwhile.
-pub struct AdminSocket {
+/// A Unix socket file owned by this process, removed when dropped unless
+/// another socket took its place meanwhile.
+#[derive(Debug)]
+pub struct SocketGuard {
     path: PathBuf,
     device: u64,
     inode: u64,
 }
 
-impl Drop for AdminSocket {
+impl SocketGuard {
+    pub fn for_path(path: &Path) -> io::Result<Self> {
+        let meta = fs::symlink_metadata(path)?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            device: meta.dev(),
+            inode: meta.ino(),
+        })
+    }
+}
+
+impl Drop for SocketGuard {
     fn drop(&mut self) {
         let ours = fs::symlink_metadata(&self.path)
             .is_ok_and(|meta| meta.dev() == self.device && meta.ino() == self.inode);
         if ours {
             let _ = fs::remove_file(&self.path);
         }
+    }
+}
+
+/// The admin socket's file guard and reloadable group membership.
+pub struct AdminSocket {
+    _guard: SocketGuard,
+    reloader: Arc<AdminGroupReloader>,
+}
+
+impl AdminSocket {
+    pub fn reloader(&self) -> Arc<dyn Reload> {
+        Arc::clone(&self.reloader) as Arc<dyn Reload>
+    }
+}
+
+/// Refreshes the admin socket's group membership on SIGHUP / `reload`.
+struct AdminGroupReloader {
+    group_name: String,
+    admitted: Arc<RwLock<Admitted>>,
+}
+
+impl Reload for AdminGroupReloader {
+    fn reload(&self) -> Result<(), String> {
+        let group = if self.group_name.is_empty() {
+            None
+        } else {
+            lookup_group(&self.group_name)
+                .map_err(|e| format!("can't read group `{}`: {e}", self.group_name))?
+        };
+        self.admitted.write().unwrap().group = group;
+        Ok(())
+    }
+
+    fn path(&self) -> &str {
+        &self.group_name
+    }
+
+    fn item(&self) -> &str {
+        "admin-group"
     }
 }
 
@@ -96,9 +148,23 @@ pub fn open(config: &AdminConfig) -> Result<Option<(ListenerConfig, AdminSocket)
 }
 
 /// Whether a process accepts connections on the Unix socket at `path`, as
-/// opposed to a socket file left behind by one that stopped.
+/// opposed to a socket file left behind by one that stopped. Errors other than
+/// `ConnectionRefused` or `NotFound` (such as `WouldBlock` on a busy socket or
+/// `PermissionDenied`) conservatively treat the socket as in use so it is
+/// never unlinked.
 pub fn in_use(path: &Path) -> bool {
-    std::os::unix::net::UnixStream::connect(path).is_ok()
+    match std::os::unix::net::UnixStream::connect(path) {
+        Ok(_) => true,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+            ) =>
+        {
+            false
+        }
+        Err(_) => true,
+    }
 }
 
 fn bind(path: &Path, group_name: &str) -> Result<(ListenerConfig, AdminSocket), String> {
@@ -119,7 +185,7 @@ fn bind(path: &Path, group_name: &str) -> Result<(ListenerConfig, AdminSocket), 
     let listener = bind_owner_only(path).map_err(|e| e.to_string())?;
     let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     // From here on, an early return removes the socket again
-    let socket = AdminSocket {
+    let guard = SocketGuard {
         path: path.to_path_buf(),
         device: meta.dev(),
         inode: meta.ino(),
@@ -139,13 +205,23 @@ fn bind(path: &Path, group_name: &str) -> Result<(ListenerConfig, AdminSocket), 
         }
     }
 
-    let admitted = Admitted { own_uid, group };
+    let admitted = Arc::new(RwLock::new(Admitted { own_uid, group }));
+    let reloader = Arc::new(AdminGroupReloader {
+        group_name: group_name.to_string(),
+        admitted: Arc::clone(&admitted),
+    });
     let mut config = ListenerConfig::new(listener, Transport::Mqtt);
     config.trusted = true;
     config.peer_filter = Some(Arc::new(move |peer: &UCred| {
-        admitted.admits(peer.uid(), peer.gid())
+        admitted.read().unwrap().admits(peer.uid(), peer.gid())
     }));
-    Ok((config, socket))
+    Ok((
+        config,
+        AdminSocket {
+            _guard: guard,
+            reloader,
+        },
+    ))
 }
 
 /// Binds the Unix socket of a `[[listeners]]` entry at `path`, born
@@ -156,8 +232,11 @@ pub fn bind_listener(
     path: &Path,
     mode: Option<u32>,
     group: Option<&str>,
-) -> Result<UnixListener, String> {
+) -> Result<(UnixListener, SocketGuard), String> {
     let failed = |e: &dyn std::fmt::Display| format!("Failed to listen on {}: {e}", path.display());
+    // SAFETY: geteuid has no preconditions and can't fail
+    let own_uid = unsafe { libc::geteuid() };
+    check_parent(path, own_uid).map_err(|e| failed(&e))?;
     if in_use(path) {
         return Err(failed(&"another process serves this socket"));
     }
@@ -174,14 +253,15 @@ pub fn bind_listener(
         None => None,
     };
     let listener = bind_owner_only(path).map_err(|e| failed(&e))?;
+    let guard = SocketGuard::for_path(path).map_err(|e| failed(&e))?;
     let mode = mode.unwrap_or(if gid.is_some() { 0o660 } else { 0o600 });
     let opened = std::os::unix::fs::lchown(path, None, gid)
         .and_then(|()| fs::set_permissions(path, fs::Permissions::from_mode(mode)));
     if let Err(e) = opened {
-        let _ = fs::remove_file(path);
+        drop(guard);
         return Err(failed(&e));
     }
-    Ok(listener)
+    Ok((listener, guard))
 }
 
 /// Binds a Unix socket at `path` whose file is born owner-only, so no one
@@ -201,20 +281,35 @@ fn bind_owner_only(path: &Path) -> io::Result<UnixListener> {
     UnixListener::from_std(socket.into())
 }
 
-/// Refuses a directory where another user could swap the socket between
-/// binding it and setting its mode: it must belong to root or the broker's
-/// user, and only its owner may write to it.
+/// Refuses a directory (or any non-sticky ancestor) where another user could
+/// swap the socket or its parent between binding it and setting its mode.
 fn check_parent(path: &Path, own_uid: u32) -> Result<(), String> {
     let parent = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
-    let meta = fs::metadata(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-    if meta.uid() != 0 && meta.uid() != own_uid {
-        return Err(format!("{} belongs to another user", parent.display()));
-    }
-    if meta.mode() & 0o022 != 0 {
-        return Err(format!("{} is writable by other users", parent.display()));
+    let canonical = fs::canonicalize(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    for (depth, dir) in canonical.ancestors().enumerate() {
+        let meta = fs::metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let mode = meta.mode();
+        if depth == 0 {
+            if meta.uid() != 0 && meta.uid() != own_uid {
+                return Err(format!("{} belongs to another user", dir.display()));
+            }
+            if mode & 0o022 != 0 {
+                return Err(format!("{} is writable by other users", dir.display()));
+            }
+        } else if mode & 0o1000 == 0 {
+            if meta.uid() != 0 && meta.uid() != own_uid {
+                return Err(format!("{} belongs to another user", dir.display()));
+            }
+            if mode & 0o022 != 0 {
+                return Err(format!(
+                    "{} is writable by other users without the sticky bit",
+                    dir.display()
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -475,18 +570,20 @@ mod tests {
         let path = dir.join("mqtt.sock");
         let mode = |path: &Path| fs::symlink_metadata(path).unwrap().mode() & 0o777;
 
-        let listener = bind_listener(&path, None, None).unwrap();
+        let (listener, guard) = bind_listener(&path, None, None).unwrap();
         assert_eq!(mode(&path), 0o600);
         // A second broker would take the socket from the first
         assert!(bind_listener(&path, None, None).is_err());
         drop(listener);
-        let _listener = bind_listener(&path, Some(0o666), None).unwrap();
+        drop(guard);
+        assert!(!path.exists(), "removed when the guard drops");
+        let (_listener, _guard) = bind_listener(&path, Some(0o666), None).unwrap();
         assert_eq!(mode(&path), 0o666);
         let _client = UnixStream::connect(&path).await.unwrap();
 
         if let Some(name) = own_group_name() {
             let grouped = dir.join("grouped.sock");
-            let _listener = bind_listener(&grouped, None, Some(&name)).unwrap();
+            let (_listener, _guard) = bind_listener(&grouped, None, Some(&name)).unwrap();
             let meta = fs::symlink_metadata(&grouped).unwrap();
             assert_eq!(meta.mode() & 0o777, 0o660);
             assert_eq!(meta.gid(), unsafe { libc::getgid() });

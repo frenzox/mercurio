@@ -4,20 +4,20 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jsonwebtoken::errors::ErrorKind;
 use jsonwebtoken::jwk::{Jwk, PublicKeyUse};
-use jsonwebtoken::{decode, decode_header, Algorithm, AlgorithmFamily, DecodingKey, Validation};
+use jsonwebtoken::{Algorithm, AlgorithmFamily, DecodingKey, Validation, decode, decode_header};
 use mercurio_core::reason::ReasonCode;
 use mercurio_server::admin::{Admin, DisconnectOptions, SessionKey};
 use mercurio_server::plugin::{
-    ready, BoxFuture, ClientInfo, Credentials, Decision, Event, Plugin, PluginKind, PluginStatus,
+    BoxFuture, ClientInfo, Credentials, Decision, Event, Plugin, PluginKind, PluginStatus, ready,
 };
 use serde_json::{Map, Value};
 use tracing::warn;
 
-use crate::config::{redacted_http_url, JwtAuthConfig};
+use crate::config::{JwtAuthConfig, redacted_http_url};
 use crate::http_auth::is_plaintext_to_remote;
 use crate::reload::Reload;
 
@@ -28,6 +28,13 @@ const JWKS_TIMEOUT: Duration = Duration::from_secs(4);
 /// Least `jwks_refresh_seconds`, as any client can make the broker fetch the
 /// set by naming a key it lacks.
 const MIN_JWKS_REFRESH: u64 = 10;
+
+/// Short retry delay after a failed JWKS refresh so a transient error does not
+/// block key rotation for the entire `jwks_refresh_seconds` window.
+const JWKS_RETRY_BACKOFF: Duration = Duration::from_secs(5);
+
+/// Upper bound on pending JWT authentications awaiting `Event::Connected`.
+const MAX_PENDING: usize = 16_384;
 
 pub(crate) struct Verifier {
     keys: Keys,
@@ -40,8 +47,8 @@ enum Keys {
     Set(Jwks),
 }
 
-/// A key and the `kid` it goes by.
-type KeyWithId = (Option<String>, DecodingKey);
+/// A key, its optional `kid`, and its declared JWK `alg` (if any).
+type KeyWithId = (Option<String>, Option<Algorithm>, DecodingKey);
 
 /// Keys fetched from `jwks_url`, fetched again when a token names a key the
 /// set lacks.
@@ -53,9 +60,9 @@ struct Jwks {
     /// Shared with the fetch, which stores its result even after the check
     /// that started it has given up
     keys: Arc<RwLock<Vec<KeyWithId>>>,
-    /// When the set was last fetched; held while fetching it, so a burst of
-    /// unknown keys makes a single request
-    fetched: tokio::sync::Mutex<Instant>,
+    /// Last fetch attempt and whether it succeeded; held while fetching so a
+    /// burst of unknown keys makes a single request
+    fetched: tokio::sync::Mutex<(Instant, bool)>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -71,6 +78,13 @@ pub(crate) enum Checked {
 
 impl Verifier {
     pub(crate) fn from_config(config: &JwtAuthConfig) -> Result<Self, String> {
+        Self::from_config_with_fetch(config, true)
+    }
+
+    pub(crate) fn from_config_with_fetch(
+        config: &JwtAuthConfig,
+        fetch_jwks: bool,
+    ) -> Result<Self, String> {
         let sources = [
             &config.secret_file,
             &config.public_key_file,
@@ -145,15 +159,20 @@ impl Verifier {
                 .max_redirects(0)
                 .build()
                 .into();
-            let keys = fetch(&agent, url, &config.algorithms)
-                .map_err(|e| format!("auth.jwt.jwks_url {}: {e}", redacted_http_url(url)))?;
+            let refresh_every = Duration::from_secs(config.jwks_refresh_seconds);
+            let keys = if fetch_jwks {
+                fetch(&agent, url, &config.algorithms)
+                    .map_err(|e| format!("auth.jwt.jwks_url {}: {e}", redacted_http_url(url)))?
+            } else {
+                Vec::new()
+            };
             Keys::Set(Jwks {
                 agent,
                 url: url.clone(),
                 algorithms: config.algorithms.clone(),
-                refresh_every: Duration::from_secs(config.jwks_refresh_seconds),
+                refresh_every,
                 keys: Arc::new(RwLock::new(keys)),
-                fetched: tokio::sync::Mutex::new(Instant::now()),
+                fetched: tokio::sync::Mutex::new((Instant::now(), true)),
             })
         } else {
             unreachable!("exactly one key source is set")
@@ -212,21 +231,25 @@ impl Verifier {
 
     /// None when the token names a key the set lacks.
     fn check_against(&self, jwks: &Jwks, password: &[u8]) -> Option<Checked> {
-        let kid = match decode_header(password) {
-            Ok(header) => header.kid,
+        let header = match decode_header(password) {
+            Ok(header) => header,
             Err(error) => return Some(Checked::Invalid(reason(error.kind()))),
         };
         let keys = jwks.keys.read().unwrap();
-        let key = match (kid, keys.as_slice()) {
-            (Some(kid), keys) => {
-                &keys
-                    .iter()
-                    .find(|(id, _)| id.as_deref() == Some(kid.as_str()))?
-                    .1
-            }
-            (None, [(_, key)]) => key,
+        let (_, key_alg, key) = match (header.kid, keys.as_slice()) {
+            (Some(kid), keys) => keys
+                .iter()
+                .find(|(id, _, _)| id.as_deref() == Some(kid.as_str()))?,
+            (None, [entry]) => entry,
             (None, _) => return Some(Checked::Invalid("the token names no key")),
         };
+        if let Some(key_alg) = key_alg {
+            if *key_alg != header.alg {
+                return Some(Checked::Invalid(
+                    "the token's algorithm does not match the key",
+                ));
+            }
+        }
         Some(self.verify(password, key))
     }
 
@@ -254,25 +277,39 @@ impl Verifier {
 impl Jwks {
     async fn refresh(&self) {
         let mut fetched = self.fetched.lock().await;
-        if fetched.elapsed() < self.refresh_every {
+        let cooldown = if fetched.1 {
+            self.refresh_every
+        } else {
+            JWKS_RETRY_BACKOFF.min(self.refresh_every)
+        };
+        if fetched.0.elapsed() < cooldown {
             return;
         }
-        *fetched = Instant::now();
+        // Record the attempt before yielding so a cancelled caller leaves a
+        // short cooldown rather than triggering an immediate duplicate fetch.
+        *fetched = (Instant::now(), false);
         let (agent, url, algorithms, keys) = (
             self.agent.clone(),
             self.url.clone(),
             self.algorithms.clone(),
             Arc::clone(&self.keys),
         );
-        let fetch = move || match fetch(&agent, &url, &algorithms) {
-            Ok(fetched) => *keys.write().unwrap() = fetched,
-            Err(e) => warn!(
-                "Fetching the JWT key set from {} failed, so the old one stays: {e}",
-                redacted_http_url(&url)
-            ),
+        let fetch_task = move || match fetch(&agent, &url, &algorithms) {
+            Ok(fetched) => {
+                *keys.write().unwrap() = fetched;
+                true
+            }
+            Err(e) => {
+                warn!(
+                    "Fetching the JWT key set from {} failed, so the old one stays: {e}",
+                    redacted_http_url(&url)
+                );
+                false
+            }
         };
-        if let Err(e) = tokio::task::spawn_blocking(fetch).await {
-            warn!("Fetching the JWT key set failed: {e}");
+        match tokio::task::spawn_blocking(fetch_task).await {
+            Ok(ok) => *fetched = (Instant::now(), ok),
+            Err(e) => warn!("Fetching the JWT key set failed: {e}"),
         }
     }
 }
@@ -303,20 +340,28 @@ fn fetch(
     let keys: Vec<KeyWithId> = keys
         .iter()
         .filter_map(|jwk| serde_json::from_value::<Jwk>(jwk.clone()).ok())
-        .filter(|jwk| jwk.common.public_key_use != Some(PublicKeyUse::Encryption))
         .filter(|jwk| {
-            jwk.common.key_algorithm.is_none_or(|alg| {
-                alg.to_string()
-                    .parse::<Algorithm>()
-                    .is_ok_and(|alg| algorithms.contains(&alg))
-            })
+            matches!(
+                jwk.common.public_key_use,
+                None | Some(PublicKeyUse::Signature)
+            )
         })
         .filter_map(|jwk| {
+            let declared_alg = match jwk.common.key_algorithm {
+                Some(alg) => {
+                    let parsed = alg.to_string().parse::<Algorithm>().ok()?;
+                    if !algorithms.contains(&parsed) {
+                        return None;
+                    }
+                    Some(parsed)
+                }
+                None => None,
+            };
             let key = DecodingKey::from_jwk(&jwk).ok()?;
             algorithms
                 .iter()
                 .any(|alg| alg.family() == key.family())
-                .then_some((jwk.common.key_id, key))
+                .then_some((jwk.common.key_id, declared_alg, key))
         })
         .collect();
     if keys.is_empty() {
@@ -388,13 +433,26 @@ struct Pending {
 
 impl Expiries {
     fn authenticated(&mut self, key: SessionKey, username: &str, expires: SystemTime) {
+        let now = Instant::now();
         self.forget(&key);
+        if self.pending.len() >= MAX_PENDING {
+            self.pending
+                .retain(|pending| now.duration_since(pending.since) < PENDING_FOR);
+            if self.pending.len() >= MAX_PENDING {
+                self.pending.remove(0);
+            }
+        }
         self.pending.push(Pending {
             key,
             username: username.to_string(),
             expires,
-            since: Instant::now(),
+            since: now,
         });
+    }
+
+    fn disconnected(&mut self, client: &ClientInfo) {
+        let key = session_key(client);
+        self.live.remove(&key);
     }
 
     /// Drops the pending login of `key`, which logged in again some other
@@ -462,9 +520,19 @@ fn session_key(client: &ClientInfo) -> SessionKey {
 }
 
 impl JwtAuth {
+    #[cfg(test)]
     pub(crate) fn from_config(config: &JwtAuthConfig) -> Result<Self, String> {
+        Self::from_config_with_fetch(config, true)
+    }
+
+    pub(crate) fn from_config_with_fetch(
+        config: &JwtAuthConfig,
+        fetch_jwks: bool,
+    ) -> Result<Self, String> {
         Ok(Self {
-            verifier: RwLock::new(Arc::new(Verifier::from_config(config)?)),
+            verifier: RwLock::new(Arc::new(Verifier::from_config_with_fetch(
+                config, fetch_jwks,
+            )?)),
             config: config.clone(),
             expiries: Mutex::default(),
             admin: OnceLock::new(),
@@ -547,10 +615,19 @@ impl Plugin for JwtAuth {
     }
 
     fn on_event<'a>(&'a self, event: &'a Event) -> BoxFuture<'a, ()> {
-        // A takeover reports the old connection's Disconnected after the
-        // new one authenticated, so only Connected changes anything
-        if let Event::Connected { client, .. } = event {
-            self.expiries.lock().unwrap().connected(client);
+        match event {
+            Event::Connected { client, .. } => {
+                self.expiries.lock().unwrap().connected(client);
+            }
+            // A takeover reports the old connection's Disconnected with
+            // SessionTakenOver after the new one authenticated, so ignore
+            // takeovers while pruning ordinary disconnects to keep `live` bounded.
+            Event::Disconnected { client, reason, .. }
+                if *reason != Some(ReasonCode::SessionTakenOver) =>
+            {
+                self.expiries.lock().unwrap().disconnected(client);
+            }
+            _ => {}
         }
         ready(())
     }
@@ -620,15 +697,15 @@ impl Reload for JwtAuth {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, UNIX_EPOCH};
 
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use jsonwebtoken::jwk::Jwk;
-    use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
-    use serde_json::{json, Value};
+    use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+    use serde_json::{Value, json};
 
     use super::*;
     use crate::http_auth::tests::{backend_with_body, join_all};
@@ -1131,9 +1208,11 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(1100)).await;
         let token = rsa_token(Some("new"));
         let check = verifier.check_async(token.as_bytes());
-        assert!(tokio::time::timeout(Duration::from_millis(50), check)
-            .await
-            .is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), check)
+                .await
+                .is_err()
+        );
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert!(is_valid(verifier.check_async(token.as_bytes()).await));
         assert_eq!(backend.requests.load(Ordering::SeqCst), 2);

@@ -326,7 +326,7 @@ group = "mercurio"
 # host = "0.0.0.0"
 # port = 8883
 # [listeners.tls]
-# authentication enabled
+# enabled = true
 # cert_path = "/etc/mercurio/server.crt"
 # key_path = "/etc/mercurio/server.key"
 #
@@ -401,7 +401,7 @@ group = "mercurio"
 # Names of the [[plugins]] its clients go through; all of them when unset
 # plugins = ["deny"]
 # [listeners.auth]
-# authentication enabled
+# enabled = true
 # allow_anonymous = false
 # password_file = "/etc/mercurio/tenant1.passwd"
 
@@ -438,7 +438,7 @@ group = "mercurio"
 # `/`, `+` or `#`
 # [bridges.tls]
 # TLS with the system's root certificates
-# authentication enabled
+# enabled = true
 # A CA, or a client certificate, turns TLS on even without `enabled`
 # ca_path = "/etc/mercurio/cloud-ca.crt"
 # Client certificate, for brokers that require mutual TLS; both or neither

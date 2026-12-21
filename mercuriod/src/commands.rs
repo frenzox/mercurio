@@ -4,11 +4,11 @@
 use std::sync::{Arc, OnceLock};
 
 use mercurio_server::{
-    admin::{check_arguments, Admin, AdminError, AdminExtension, ErrorCode, Paging, SessionKey},
+    admin::{Admin, AdminError, AdminExtension, ErrorCode, Paging, SessionKey, check_arguments},
     plugin::BoxFuture,
 };
-use serde::{de::DeserializeOwned, Deserialize};
-use serde_json::{json, Value};
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{Value, json};
 use tracing::info;
 
 use crate::bridge::BridgeStatus;
@@ -101,9 +101,15 @@ impl DaemonCommands {
         Ok(json!({ "bridges": bridges, "totalCount": self.bridges.len() }))
     }
 
-    fn reload(&self) -> Value {
+    async fn reload(&self) -> Result<Value, AdminError> {
         info!("Reloading on request");
-        json!({ "items": reload::reload_all(&self.reloadable) })
+        let files = Arc::clone(&self.reloadable);
+        let items = tokio::task::spawn_blocking(move || reload::reload_all(&files))
+            .await
+            .map_err(|e| {
+                AdminError::new(ErrorCode::Unavailable, format!("reload task failed: {e}"))
+            })?;
+        Ok(json!({ "items": items }))
     }
 
     fn set_log_level(&self, args: &Value) -> Result<Value, AdminError> {
@@ -134,7 +140,7 @@ impl AdminExtension for DaemonCommands {
                 "listBridges" => self.list_bridges(args).await,
                 "getLogLevel" => Ok(json!({ "level": self.log_level.get() })),
                 "setLogLevel" => self.set_log_level(args),
-                "reload" => Ok(self.reload()),
+                "reload" => self.reload().await,
                 "getConfig" => self.config.clone().ok_or_else(|| {
                     AdminError::new(
                         ErrorCode::Unavailable,
@@ -160,7 +166,7 @@ mod tests {
         admin::{AdminExtension, ErrorCode},
         server::{ListenerConfig, LocalConnector, LocalListener, Server, ServerConfig, Transport},
     };
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
     use tokio::net::TcpListener;
 
     use super::DaemonCommands;
