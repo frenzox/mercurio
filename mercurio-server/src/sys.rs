@@ -4,8 +4,8 @@
 use std::{
     collections::BTreeMap,
     sync::{
-        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc, RwLock,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -242,7 +242,13 @@ impl<S: RetainedMessageStore> RetainedMessageStore for SysOverlay<S> {
     async fn remove_expired_retained(&self) -> StorageResult<usize> {
         let removed = self.store.remove_expired_retained().await?;
         self.count(0, removed);
-        Ok(removed)
+        let sys_removed = {
+            let mut sys = self.sys.write().unwrap();
+            let before = sys.len();
+            sys.retain(|_, message| !message.is_expired());
+            before - sys.len()
+        };
+        Ok(removed + sys_removed)
     }
 }
 
