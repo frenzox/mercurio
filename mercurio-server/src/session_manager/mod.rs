@@ -1081,11 +1081,40 @@ impl<S: BatchStore + 'static> SessionManager<S> {
                 self.writers.write(
                     key,
                     Write::SetExpiry {
-                        interval: expiry.as_secs() as u32,
-                        expires_at: unix_millis() + expiry.as_millis() as u64,
+                        interval: expiry.as_secs().try_into().unwrap_or(u32::MAX),
+                        expires_at: unix_millis().saturating_add(
+                            expiry.as_millis().try_into().unwrap_or(u64::MAX),
+                        ),
                     },
                 );
             }
+        }
+    }
+
+    /// Persists that a session whose expiry was previously finite now never
+    /// expires (e.g. updated to `u32::MAX` in MQTT 5 DISCONNECT).
+    pub(crate) async fn persist_never_expire(&self, key: &SessionKey, generation: u64) {
+        let session = {
+            let manager = self.shared.state.lock().await;
+            manager
+                .sessions
+                .get(key)
+                .map(|s| s.session())
+                .filter(|s| s.generation() == generation)
+        };
+        if let Some(session) = session {
+            let snapshot = session.snapshot().await;
+            let owner = session.owner().await;
+            self.writers.write(
+                key,
+                Write::SaveSession(SessionState {
+                    client_id: key.client_id.clone(),
+                    subscriptions: snapshot.subscriptions,
+                    expiry_interval: None,
+                    expires_at: None,
+                    owner,
+                }),
+            );
         }
     }
 
@@ -1497,12 +1526,16 @@ impl<S: BatchStore + 'static> SessionManager<S> {
     }
 
     /// Removes from storage a will `take_restored_will` claimed, now that
-    /// it is published, with its session if that ended meanwhile.
+    /// it is published, with its session if that ended meanwhile. Only deletes
+    /// the stored will if no new connection has attached since startup
+    /// (`generation == 0`), so a newly registered will is never overwritten.
     pub(crate) async fn restored_will_published(&self, key: &SessionKey) {
         let manager = self.shared.state.lock().await;
-        if manager.sessions.contains_key(key) || manager.connections.contains_key(key) {
-            self.writers.write(key, Write::DeleteWill);
-        } else {
+        if let Some(guard) = manager.sessions.get(key) {
+            if guard.session().generation() == 0 && !manager.connections.contains_key(key) {
+                self.writers.write(key, Write::DeleteWill);
+            }
+        } else if !manager.connections.contains_key(key) {
             self.writers.write(key, Write::DeleteSession);
             self.writers.close(key);
         }
@@ -1624,6 +1657,20 @@ impl<S: BatchStore + 'static> SessionManager<S> {
     /// Called when will is cleared (clean disconnect) or published (abnormal disconnect).
     pub(crate) fn delete_will(&self, key: &SessionKey) {
         self.writers.write(key, Write::DeleteWill);
+    }
+
+    /// Delete persisted will message only if no newer connection has replaced
+    /// `generation`, so publishing a delayed will cannot delete a reconnected
+    /// client's new will.
+    pub(crate) async fn delete_will_if_generation(&self, key: &SessionKey, generation: u64) {
+        let manager = self.shared.state.lock().await;
+        let superseded = manager
+            .sessions
+            .get(key)
+            .is_some_and(|guard| guard.session().generation() != generation);
+        if !superseded {
+            self.writers.write(key, Write::DeleteWill);
+        }
     }
 
     /// Stores a QoS 1 or 2 message sent and awaiting acknowledgment,
