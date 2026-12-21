@@ -205,11 +205,7 @@ impl Endpoint {
         };
         let name = address.clone().or_else(|| path.clone()).unwrap_or_default();
         if let Some(kind) = config.problem() {
-            return Err(ConfigError {
-                listener: index,
-                name,
-                kind,
-            });
+            return Err(ConfigError::listener(index, name, kind));
         }
         let state = Arc::new(ListenerState {
             name: name.into(),
@@ -946,6 +942,9 @@ impl<St: MqttStore + 'static> ServerBuilder<St> {
             local_listener,
             storage,
         } = self;
+        if let Some(kind) = config.problem() {
+            return Err(ConfigError::broker(kind).into());
+        }
         let ServerConfig {
             auth: auth_config,
             limits,
@@ -2354,10 +2353,24 @@ where
                         .await;
                 }
                 if let Some(packet) = packet {
+                    let packet_id = match &packet {
+                        ControlPacket::Publish(p) => p.packet_id,
+                        _ => None,
+                    };
                     let is_publish = matches!(packet, ControlPacket::Publish(_));
-                    Box::pin(self.connection.write_packet(packet)).await?;
-                    if is_publish {
-                        Stats::add(&self.stats.messages_sent);
+                    if let Some(write) = self.connection.try_write_packet(packet) {
+                        Box::pin(write).await?;
+                        if is_publish {
+                            Stats::add(&self.stats.messages_sent);
+                        }
+                    } else if let Some(packet_id) = packet_id {
+                        session
+                            .give_up(crate::session::Held::Unacknowledged(packet_id))
+                            .await;
+                        session.count_drop(DropCause::TooLarge);
+                        self.session_manager
+                            .save_changes(&key, [Write::RemoveInflight(packet_id)])
+                            .await;
                     }
                     continue;
                 }
@@ -2373,9 +2386,23 @@ where
                 _ = &mut paused, if !reading => {
                     reading = true;
                     // A client with nothing waiting by now has slowed down
-                    // to its rate; one with more is still over it
+                    // to its rate; one still in debt or with more waiting
+                    // past its grace is disconnected.
+                    if pacing.past_grace() && pacing.in_debt() {
+                        warn!("Client {} stayed over its publish rate, disconnecting", key);
+                        return Err(ReasonCode::MessageRateTooHigh.into());
+                    }
                     match self.connection.read_packet().now_or_never() {
-                        Some(packet) => Step::Read(packet?),
+                        Some(packet) => {
+                            if pacing.past_grace() {
+                                warn!(
+                                    "Client {} stayed over its publish rate, disconnecting",
+                                    key
+                                );
+                                return Err(ReasonCode::MessageRateTooHigh.into());
+                            }
+                            Step::Read(packet?)
+                        }
                         None => {
                             pacing.caught_up();
                             Step::Done(Flow::PacketHandled)
@@ -2427,6 +2454,9 @@ where
                                 warn!("Client {} stayed over its publish rate, disconnecting", key);
                                 return Err(ReasonCode::MessageRateTooHigh.into());
                             }
+                            let wait = pacing
+                                .grace_remaining()
+                                .map_or(wait, |rem| wait.min(rem + Duration::from_millis(1)));
                             reading = false;
                             paused
                                 .as_mut()
@@ -2534,7 +2564,7 @@ where
         }
         // Encoded within this block, so only its bytes wait while the
         // in-flight record is stored, not the packet
-        let (write, inflight) = {
+        let encoded = {
             let Some(Outgoing { packet, inflight }) = session.prepare_publish(message).await else {
                 if let Some(sequence) = journaled {
                     self.session_manager.dequeue(key, sequence).await;
@@ -2542,7 +2572,25 @@ where
                 return Ok(Flow::Continue);
             };
             debug!("Sending {} to client {}", describe(&packet), key);
-            (self.connection.write_packet(packet), inflight)
+            match self.connection.try_write_packet(packet) {
+                Some(write) => Ok((write, inflight)),
+                None => Err(inflight.map(|m| m.packet_id)),
+            }
+        };
+        let (write, inflight) = match encoded {
+            Ok(pair) => pair,
+            Err(packet_id) => {
+                if let Some(packet_id) = packet_id {
+                    session
+                        .give_up(crate::session::Held::Unacknowledged(packet_id))
+                        .await;
+                }
+                session.count_drop(DropCause::TooLarge);
+                if let Some(sequence) = journaled {
+                    self.session_manager.dequeue(key, sequence).await;
+                }
+                return Ok(Flow::Continue);
+            }
         };
         match inflight {
             Some(inflight) => {
