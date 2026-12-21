@@ -107,8 +107,16 @@ impl Session {
         let state = self.shared.state.lock().await;
         let presence = &state.presence;
         let seen = presence.connected_at.is_some();
+        let username = if presence.disconnected_at.is_none() {
+            state
+                .verified_user
+                .clone()
+                .or_else(|| state.owner.username.clone())
+        } else {
+            state.owner.username.clone()
+        };
         SessionSnapshot {
-            username: state.owner.username.clone(),
+            username,
             peer: state.peer,
             listener: presence.listener.clone(),
             protocol_version: seen.then_some(state.client.protocol_version),

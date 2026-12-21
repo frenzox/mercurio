@@ -8,23 +8,23 @@ use std::{
 };
 
 use mercurio_core::{
-    message::{unix_millis, Message, MessageProperties},
+    message::{Message, MessageProperties, unix_millis},
     properties::{MessageExpiryInterval, SubscriptionIdentifier, TopicAlias},
     qos::QoS,
     reason::ReasonCode,
 };
 use mercurio_packets::{
+    ControlPacket, Packet,
     puback::PubAckPacket,
     pubcomp::PubCompPacket,
     publish::{PublishPacket, PublishProperties},
     pubrec::PubRecPacket,
     pubrel::PubRelPacket,
-    ControlPacket, Packet,
 };
 use mercurio_storage::{InflightMessage, Write};
 use tracing::warn;
 
-use super::{message_properties, Handled, Session, State};
+use super::{Handled, Session, State, message_properties};
 use crate::{error::Result, sys::DropCause};
 
 /// The PUBLISH properties forwarding a message's application properties,
@@ -131,22 +131,37 @@ impl Inflight {
     }
 
     /// PUBACK: the client took the QoS 1 message.
-    fn acknowledge(&mut self, packet_id: u16) -> Write {
-        self.unacknowledged_messages.remove(&packet_id);
-        self.unsent.retain(|id| *id != packet_id);
-        Write::RemoveInflight(packet_id)
+    fn acknowledge(&mut self, packet_id: u16) -> Option<Write> {
+        if self
+            .unacknowledged_messages
+            .get(&packet_id)
+            .is_some_and(|sent| sent.publish.qos_level == QoS::AtLeastOnce)
+        {
+            self.unacknowledged_messages.remove(&packet_id);
+            self.unsent.retain(|id| *id != packet_id);
+            Some(Write::RemoveInflight(packet_id))
+        } else {
+            None
+        }
     }
 
     /// PUBREC: the client took the QoS 2 message, which awaits PUBCOMP
-    /// from now on. False if `packet_id` had no exchange in progress.
+    /// from now on. False if `packet_id` had no QoS 2 exchange in progress.
     fn release(&mut self, packet_id: u16) -> bool {
-        let sequence = match self.unacknowledged_messages.remove(&packet_id) {
-            Some(sent) => Some(sent.sequence),
-            None => self.pubrecs.get(&packet_id).copied(),
+        let sequence = if self
+            .unacknowledged_messages
+            .get(&packet_id)
+            .is_some_and(|sent| sent.publish.qos_level == QoS::ExactlyOnce)
+        {
+            self.unacknowledged_messages
+                .remove(&packet_id)
+                .map(|sent| sent.sequence)
+        } else {
+            self.pubrecs.get(&packet_id).copied()
         };
-        self.unsent.retain(|id| *id != packet_id);
         match sequence {
             Some(sequence) => {
+                self.unsent.retain(|id| *id != packet_id);
                 self.pubrecs.insert(packet_id, sequence);
                 true
             }
@@ -154,19 +169,30 @@ impl Inflight {
         }
     }
 
-    /// A PUBREC with a failure reason: the client won't take the message,
+    /// A PUBREC with a failure reason: the client won't take the QoS 2 message,
     /// which ends its exchange.
-    fn refuse(&mut self, packet_id: u16) -> Write {
-        self.unacknowledged_messages.remove(&packet_id);
-        self.unsent.retain(|id| *id != packet_id);
-        self.pubrecs.remove(&packet_id);
-        Write::RemoveInflight(packet_id)
+    fn refuse(&mut self, packet_id: u16) -> Option<Write> {
+        let mut removed = false;
+        if self
+            .unacknowledged_messages
+            .get(&packet_id)
+            .is_some_and(|sent| sent.publish.qos_level == QoS::ExactlyOnce)
+        {
+            self.unacknowledged_messages.remove(&packet_id);
+            self.unsent.retain(|id| *id != packet_id);
+            removed = true;
+        }
+        if self.pubrecs.remove(&packet_id).is_some() {
+            removed = true;
+        }
+        removed.then_some(Write::RemoveInflight(packet_id))
     }
 
     /// PUBCOMP: the QoS 2 exchange is over.
-    fn complete(&mut self, packet_id: u16) -> Write {
-        self.pubrecs.remove(&packet_id);
-        Write::RemoveInflight(packet_id)
+    fn complete(&mut self, packet_id: u16) -> Option<Write> {
+        self.pubrecs
+            .remove(&packet_id)
+            .map(|_| Write::RemoveInflight(packet_id))
     }
 
     /// Lets go of an unacknowledged message. False if it wasn't held.
@@ -322,7 +348,7 @@ impl Session {
         let mut session = self.shared.state.lock().await;
         Ok(Handled {
             response: None,
-            write: Some(session.inflight.acknowledge(packet.packet_id)),
+            write: session.inflight.acknowledge(packet.packet_id),
         })
     }
 
@@ -334,7 +360,7 @@ impl Session {
         if packet.reason.code() >= 0x80 {
             return Ok(Handled {
                 response: None,
-                write: Some(session.inflight.refuse(packet_id)),
+                write: session.inflight.refuse(packet_id),
             });
         }
 
@@ -359,7 +385,7 @@ impl Session {
         let mut session = self.shared.state.lock().await;
         Ok(Handled {
             response: None,
-            write: Some(session.inflight.complete(packet.packet_id)),
+            write: session.inflight.complete(packet.packet_id),
         })
     }
 
@@ -718,10 +744,33 @@ impl State {
         usize::from(receive_maximum.min(self.max_inflight))
     }
 
-    /// Whether `publish` is larger than the client accepts.
+    /// Whether `publish` is larger than the client accepts, taking into account
+    /// any listener mount point stripped from the topic and response topic
+    /// before encoding.
     fn too_big(&self, publish: &PublishPacket) -> bool {
-        self.client_maximum_packet_size()
-            .is_some_and(|maximum| publish.encoded_size(self.client.protocol_version) > maximum)
+        let Some(maximum) = self.client_maximum_packet_size() else {
+            return false;
+        };
+        let mount_point = self
+            .connection_info
+            .as_ref()
+            .and_then(|c| c.mount_point.as_deref());
+        let Some(mount_point) = mount_point else {
+            return publish.encoded_size(self.client.protocol_version) > maximum;
+        };
+        let mut stripped = publish.clone();
+        if let Some(topic) = stripped.topic_name.strip_prefix(mount_point) {
+            stripped.topic_name = topic.to_string();
+        }
+        if let Some(props) = &mut stripped.properties {
+            if let Some(rt) = &mut props.response_topic {
+                match rt.value.strip_prefix(mount_point) {
+                    Some(rest) if !rest.is_empty() => rt.value = rest.to_string(),
+                    _ => props.response_topic = None,
+                }
+            }
+        }
+        stripped.encoded_size(self.client.protocol_version) > maximum
     }
 }
 
@@ -776,14 +825,23 @@ mod tests {
     #[test]
     fn test_acknowledgements_and_refusals_end_the_exchange() {
         let mut inflight = Inflight::default();
-        let acknowledged = sent(&mut inflight);
+        let ack_id = inflight.next_packet_id().unwrap();
+        let mut qos1 = publish(ack_id);
+        qos1.qos_level = QoS::AtLeastOnce;
+        inflight.send(ack_id, qos1, None, None);
+
         let refused = sent(&mut inflight);
         let released = sent(&mut inflight);
+        // QoS mismatch acknowledgements are ignored
+        assert!(inflight.acknowledge(refused).is_none());
+        assert!(!inflight.release(ack_id));
+        assert!(inflight.refuse(ack_id).is_none());
         assert!(inflight.release(released));
 
-        inflight.acknowledge(acknowledged);
-        inflight.refuse(refused);
-        inflight.refuse(released);
+        assert!(inflight.acknowledge(ack_id).is_some());
+        assert!(inflight.refuse(refused).is_some());
+        assert!(inflight.refuse(released).is_some());
+        assert!(inflight.complete(999).is_none());
         assert_eq!(inflight.len(), 0);
         assert_eq!(inflight.in_flight(), 0);
     }
