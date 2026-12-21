@@ -670,15 +670,32 @@ impl Config {
             }
         }
         for plugin in &self.plugins {
-            if let Some(ms) = plugin
-                .timeout_ms
-                .filter(|ms| Duration::from_millis(*ms) > limit)
-            {
+            if plugin.memory_mb == 0 || plugin.memory_mb > 4096 {
                 return Err(format!(
-                    "[[plugins]] `{}`: `timeout_ms` = {ms} is longer than [server] `plugin_timeout` = {} seconds, which would cut its calls short; lower the first or raise the second",
-                    plugin.name(),
-                    self.server.plugin_timeout
+                    "[[plugins]] `{}`: `memory_mb` must be between 1 and 4096",
+                    plugin.name()
                 ));
+            }
+            if plugin.instances == Some(0) {
+                return Err(format!(
+                    "[[plugins]] `{}`: `instances` must be at least 1",
+                    plugin.name()
+                ));
+            }
+            if let Some(ms) = plugin.timeout_ms {
+                if ms < 10 {
+                    return Err(format!(
+                        "[[plugins]] `{}`: `timeout_ms` must be at least 10",
+                        plugin.name()
+                    ));
+                }
+                if Duration::from_millis(ms) > limit {
+                    return Err(format!(
+                        "[[plugins]] `{}`: `timeout_ms` = {ms} is longer than [server] `plugin_timeout` = {} seconds, which would cut its calls short; lower the first or raise the second",
+                        plugin.name(),
+                        self.server.plugin_timeout
+                    ));
+                }
             }
         }
         Ok(())

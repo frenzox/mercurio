@@ -878,7 +878,10 @@ async fn load_plugins(
             timeout: plugin
                 .timeout_ms
                 .map_or(plugin_timeout, Duration::from_millis),
-            memory: plugin.memory_mb << 20,
+            memory: plugin
+                .memory_mb
+                .checked_shl(20)
+                .ok_or_else(|| format!("Plugin `{name}`: `memory_mb` overflows"))?,
             broker: Some(broker.clone()),
         };
         let loaded_plugin = wasm::WasmPlugin::load(&runtime, settings)

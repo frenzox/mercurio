@@ -4,7 +4,7 @@
 use std::{
     collections::BTreeMap,
     future::Future,
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{Arc, Mutex},
 };
 
@@ -129,9 +129,77 @@ impl Kv {
 
 /// The network a plugin may reach.
 pub(crate) struct Allowed {
-    /// `host:port`, lower case, with the default port filled in
-    pub(crate) http: Arc<[String]>,
+    pub(crate) http: Arc<[HttpRule]>,
     pub(crate) sockets: Arc<[SocketAddr]>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HttpScheme {
+    Http,
+    Https,
+}
+
+/// One parsed `allow_http` rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HttpRule {
+    /// Required scheme, or `None` when an explicit non-default port was given
+    /// without a scheme.
+    pub(crate) scheme: Option<HttpScheme>,
+    /// Lowercase host (with brackets stripped for IPv6 literals).
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    /// True when the operator named an IP literal or `localhost` directly;
+    /// DNS hostnames must resolve only to globally routable addresses.
+    pub(crate) allow_non_global: bool,
+}
+
+impl HttpRule {
+    fn parse(entry: &str) -> anyhow::Result<Self> {
+        let (explicit_scheme, rest) = if let Some(rest) = entry.strip_prefix("https://") {
+            (Some(HttpScheme::Https), rest)
+        } else if let Some(rest) = entry.strip_prefix("http://") {
+            (Some(HttpScheme::Http), rest)
+        } else if entry.contains("://") {
+            anyhow::bail!("`{entry}` in allow_http: only http:// and https:// are supported");
+        } else {
+            (None, entry)
+        };
+        if rest.contains(['/', '?', '#', '@']) {
+            anyhow::bail!("`{entry}` in allow_http: name only host and optional port");
+        }
+        let authority: http::uri::Authority = rest
+            .parse()
+            .map_err(|error| anyhow::anyhow!("`{entry}` in allow_http: {error}"))?;
+        let raw_host = authority.host();
+        if raw_host.is_empty() {
+            anyhow::bail!("`{entry}` in allow_http: missing host");
+        }
+        let host = raw_host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_ascii_lowercase();
+        let (scheme, port) = match (explicit_scheme, authority.port_u16()) {
+            (Some(HttpScheme::Https), port) => (Some(HttpScheme::Https), port.unwrap_or(443)),
+            (Some(HttpScheme::Http), port) => (Some(HttpScheme::Http), port.unwrap_or(80)),
+            (None, None) => (Some(HttpScheme::Https), 443),
+            (None, Some(443)) => (Some(HttpScheme::Https), 443),
+            (None, Some(80)) => (Some(HttpScheme::Http), 80),
+            (None, Some(port)) => (None, port),
+        };
+        let allow_non_global = host == "localhost" || host.parse::<IpAddr>().is_ok();
+        Ok(HttpRule {
+            scheme,
+            host,
+            port,
+            allow_non_global,
+        })
+    }
+
+    fn matches(&self, scheme: HttpScheme, host: &str, port: u16) -> bool {
+        self.port == port
+            && self.host == host
+            && self.scheme.is_none_or(|required| required == scheme)
+    }
 }
 
 impl Allowed {
@@ -142,13 +210,7 @@ impl Allowed {
         // someone needs them
         let http = http
             .iter()
-            .map(|entry| {
-                let authority: http::uri::Authority = entry
-                    .parse()
-                    .map_err(|error| anyhow::anyhow!("`{entry}` in allow_http: {error}"))?;
-                let port = authority.port_u16().unwrap_or(443);
-                Ok(format!("{}:{port}", authority.host()).to_ascii_lowercase())
-            })
+            .map(|entry| HttpRule::parse(entry))
             .collect::<anyhow::Result<_>>()?;
         let sockets = sockets
             .iter()
@@ -305,7 +367,7 @@ impl WasiHttpView for State {
 /// Sends a plugin's HTTP requests to the hosts it may reach and refuses
 /// the others.
 struct AllowHttp {
-    hosts: Arc<[String]>,
+    hosts: Arc<[HttpRule]>,
     name: Arc<str>,
 }
 
@@ -325,16 +387,47 @@ impl WasiHttpHooks for AllowHttp {
                 )>,
             > + Send,
     > {
-        let target = authority(request.uri());
-        if !target.as_ref().is_some_and(|t| self.hosts.contains(t)) {
+        let parsed = request_target(request.uri());
+        let matched = parsed.as_ref().and_then(|(scheme, host, port)| {
+            self.hosts
+                .iter()
+                .find(|rule| rule.matches(*scheme, host, *port))
+                .cloned()
+        });
+        let Some(((_scheme, host, port), rule)) = parsed.zip(matched) else {
+            let shown = request
+                .uri()
+                .authority()
+                .map(|a| a.as_str())
+                .unwrap_or("no host");
             tracing::warn!(
                 plugin = %self.name,
-                "Refused an HTTP request to {}",
-                target.as_deref().unwrap_or("no host")
+                "Refused an HTTP request to {shown}"
             );
             return Box::new(async { Err(wasmtime_wasi_http::Error::HttpRequestDenied) });
-        }
+        };
+        let plugin_name = Arc::clone(&self.name);
         Box::new(async move {
+            if !rule.allow_non_global {
+                let addrs = tokio::net::lookup_host((host.as_str(), port))
+                    .await
+                    .map_err(|_| wasmtime_wasi_http::Error::HttpRequestDenied)?;
+                let mut found = false;
+                for addr in addrs {
+                    found = true;
+                    if !is_global_ip(addr.ip()) {
+                        tracing::warn!(
+                            plugin = %plugin_name,
+                            "Refused an HTTP request to {host}:{port} resolving to non-global address {}",
+                            addr.ip()
+                        );
+                        return Err(wasmtime_wasi_http::Error::HttpRequestDenied);
+                    }
+                }
+                if !found {
+                    return Err(wasmtime_wasi_http::Error::HttpRequestDenied);
+                }
+            }
             let (response, io) = wasmtime_wasi_http::default_send_request(request, options).await?;
             Ok((
                 response.map(BodyExt::boxed_unsync),
@@ -344,16 +437,72 @@ impl WasiHttpHooks for AllowHttp {
     }
 }
 
-/// `host:port` of a request, lower case, with the scheme's default port
-/// when the URI has none.
-fn authority(uri: &http::Uri) -> Option<String> {
+/// Scheme, lowercase host (without IPv6 brackets), and port of an outgoing
+/// HTTP request; `None` if userinfo is present or the scheme is unsupported.
+fn request_target(uri: &http::Uri) -> Option<(HttpScheme, String, u16)> {
     let authority = uri.authority()?;
+    if authority.as_str().contains('@') {
+        return None;
+    }
+    let scheme = match uri.scheme() {
+        Some(s) if *s == http::uri::Scheme::HTTP => HttpScheme::Http,
+        Some(s) if *s == http::uri::Scheme::HTTPS => HttpScheme::Https,
+        None => HttpScheme::Https,
+        Some(_) => return None,
+    };
     let port = match authority.port_u16() {
         Some(port) => port,
-        None if uri.scheme() == Some(&http::uri::Scheme::HTTP) => 80,
-        None => 443,
+        None => match scheme {
+            HttpScheme::Http => 80,
+            HttpScheme::Https => 443,
+        },
     };
-    Some(format!("{}:{port}", authority.host()).to_ascii_lowercase())
+    let host = authority
+        .host()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    Some((scheme, host, port))
+}
+
+fn is_global_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    !(ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        // Shared address space / CGNAT (RFC 6598): 100.64.0.0/10
+        || (a == 100 && (b & 0b1100_0000) == 64)
+        // Reserved / future use: 240.0.0.0/4 and 0.0.0.0/8
+        || a == 0
+        || a >= 240)
+}
+
+fn is_global_v6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_global_v4(v4);
+    }
+    let seg0 = ip.segments()[0];
+    !(ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        // Unique local addresses (fc00::/7)
+        || (seg0 & 0xfe00) == 0xfc00
+        // Link-local unicast (fe80::/10)
+        || (seg0 & 0xffc0) == 0xfe80)
+}
+
+fn is_global_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_global_v4(v4),
+        IpAddr::V6(v6) => is_global_v6(v6),
+    }
 }
 
 /// The most bytes of one message a plugin logs; the rest is cut.
@@ -467,18 +616,29 @@ mod tests {
                 "Audit.example.com".into(),
                 "10.0.0.5:8080".into(),
                 "plain.example.com:80".into(),
+                "https://secure.example.com:8443".into(),
             ],
             &[],
         )
         .unwrap();
-        assert_eq!(
-            &*allowed.http,
-            [
-                "audit.example.com:443",
-                "10.0.0.5:8080",
-                "plain.example.com:80"
-            ]
-        );
+        assert!(allowed.http[0].matches(HttpScheme::Https, "audit.example.com", 443));
+        // Bare hostname without port pins HTTPS and refuses plaintext downgrade
+        assert!(!allowed.http[0].matches(HttpScheme::Http, "audit.example.com", 443));
+        assert!(!allowed.http[0].allow_non_global);
+
+        assert!(allowed.http[1].matches(HttpScheme::Http, "10.0.0.5", 8080));
+        assert!(allowed.http[1].matches(HttpScheme::Https, "10.0.0.5", 8080));
+        assert!(allowed.http[1].allow_non_global);
+
+        assert!(allowed.http[2].matches(HttpScheme::Http, "plain.example.com", 80));
+        assert!(!allowed.http[2].matches(HttpScheme::Https, "plain.example.com", 80));
+
+        assert!(allowed.http[3].matches(HttpScheme::Https, "secure.example.com", 8443));
+        assert!(!allowed.http[3].matches(HttpScheme::Http, "secure.example.com", 8443));
+
+        // Userinfo and unsupported schemes are refused
+        assert!(Allowed::parse(&["user:pass@example.com".into()], &[]).is_err());
+        assert!(Allowed::parse(&["ftp://example.com".into()], &[]).is_err());
     }
 
     #[test]
@@ -524,17 +684,31 @@ mod tests {
     fn test_requests_match_with_the_default_port() {
         let uri = |s: &str| s.parse::<http::Uri>().unwrap();
         assert_eq!(
-            authority(&uri("https://Audit.example.com/x")).as_deref(),
-            Some("audit.example.com:443")
+            request_target(&uri("https://Audit.example.com/x")),
+            Some((HttpScheme::Https, "audit.example.com".into(), 443))
         );
         assert_eq!(
-            authority(&uri("http://example.com/")).as_deref(),
-            Some("example.com:80")
+            request_target(&uri("http://example.com/")),
+            Some((HttpScheme::Http, "example.com".into(), 80))
         );
         assert_eq!(
-            authority(&uri("http://example.com:8080/")).as_deref(),
-            Some("example.com:8080")
+            request_target(&uri("http://example.com:8080/")),
+            Some((HttpScheme::Http, "example.com".into(), 8080))
         );
+        assert_eq!(
+            request_target(&uri("https://user:pass@example.com/")),
+            None
+        );
+        assert!(!is_global_ip("127.0.0.1".parse().unwrap()));
+        assert!(!is_global_ip("169.254.169.254".parse().unwrap()));
+        assert!(!is_global_ip("10.0.0.1".parse().unwrap()));
+        assert!(!is_global_ip("100.64.0.1".parse().unwrap()));
+        assert!(!is_global_ip("::1".parse().unwrap()));
+        assert!(!is_global_ip("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(!is_global_ip("fe80::1".parse().unwrap()));
+        assert!(!is_global_ip("fc00::1".parse().unwrap()));
+        assert!(is_global_ip("93.184.216.34".parse().unwrap()));
+        assert!(is_global_ip("2606:2800:220:1::".parse().unwrap()));
     }
 
     #[tokio::test]
