@@ -14,9 +14,12 @@ use crate::{
 
 macro_rules! def_prop {
     ($t:ident {$i:ident: $a:expr, $($n:tt: $s:ty),*})  => {
-        def_prop!($t {$i: $a, $($n: $s),*} valid: |_p| true);
+        def_prop!($t {$i: $a, $($n: $s),*} valid: |_p| true, invalid: ReasonCode::ProtocolError);
     };
     ($t:ident {$i:ident: $a:expr, $($n:tt: $s:ty),*} valid: |$p:ident| $valid:expr)  => {
+        def_prop!($t {$i: $a, $($n: $s),*} valid: |$p| $valid, invalid: ReasonCode::ProtocolError);
+    };
+    ($t:ident {$i:ident: $a:expr, $($n:tt: $s:ty),*} valid: |$p:ident| $valid:expr, invalid: $reason:expr)  => {
         /// An MQTT 5 property. Its meaning is described on the [`Property`]
         /// variant of the same name.
         #[derive(Debug, Default, PartialEq, Eq, Clone)]
@@ -33,7 +36,8 @@ macro_rules! def_prop {
             }
 
             /// Whether the spec allows the value; the decoder refuses the
-            /// others as a protocol error, and the encoder refuses them too.
+            /// others with the spec's reason code, and the encoder refuses
+            /// them too.
             pub fn is_valid(&self) -> bool {
                 let $p = self;
                 $valid
@@ -68,7 +72,11 @@ macro_rules! def_prop {
 
         impl Decoder for $t {
             fn decode<T: Buf>(buffer: &mut T) -> crate::Result<Self> {
-                Ok($t::new($(<$s>::decode(buffer)?,)*))
+                let prop = $t::new($(<$s>::decode(buffer)?,)*);
+                if !prop.is_valid() {
+                    return Err($reason.into());
+                }
+                Ok(prop)
             }
         }
     }
@@ -210,7 +218,7 @@ def_prop!(TopicAliasMaximum {
 def_prop!(TopicAlias {
     ID: 0x23,
     value: u16
-} valid: |p| p.value != 0);
+} valid: |p| p.value != 0, invalid: ReasonCode::TopicAliasInvalid);
 
 def_prop!(MaximumQoS {
     ID: 0x24,
@@ -391,23 +399,6 @@ fn decode_with_id<T: Buf>(id: u32, buffer: &mut T) -> crate::Result<Property> {
         _ => return Err(ReasonCode::MalformedPacket.into()),
     };
 
-    // Values the spec rules out are protocol errors. A Response Topic is a
-    // topic name, never a filter [MQTT-3.3.2-14]
-    let valid = match &property {
-        Property::PayloadFormatIndicator(p) => p.is_valid(),
-        Property::RequestProblemInformation(p) => p.is_valid(),
-        Property::RequestResponseInformation(p) => p.is_valid(),
-        Property::MaximumQoS(p) => p.is_valid(),
-        Property::TopicAlias(p) => p.is_valid(),
-        Property::ReceiveMaximum(p) => p.is_valid(),
-        Property::MaximumPacketSize(p) => p.is_valid(),
-        Property::ResponseTopic(p) => p.is_valid(),
-        _ => true,
-    };
-    if !valid {
-        return Err(ReasonCode::ProtocolError.into());
-    }
-
     Ok(property)
 }
 
@@ -481,15 +472,13 @@ mod tests {
 
     #[test]
     fn test_out_of_range_values_are_protocol_errors() {
-        let invalid: [&[u8]; 6] = [
+        let invalid: [&[u8]; 5] = [
             // Payload Format Indicator 2
             &[0x01, 0x02],
             // Request Problem Information 2
             &[0x17, 0x02],
             // Retain Available 2
             &[0x25, 0x02],
-            // Topic Alias 0
-            &[0x23, 0x00, 0x00],
             // Receive Maximum 0
             &[0x21, 0x00, 0x00],
             // Subscription Identifier 0
@@ -504,6 +493,20 @@ mod tests {
                 "{bytes:02x?}"
             );
         }
+
+        // Topic Alias 0 is TopicAliasInvalid (0x94), both via Property::decode and directly
+        assert!(matches!(
+            decode(&[0x23, 0x00, 0x00]),
+            Err(crate::error::Error::Reason(ReasonCode::TopicAliasInvalid))
+        ));
+        assert!(matches!(
+            TopicAlias::decode(&mut Bytes::from_static(&[0x00, 0x00])),
+            Err(crate::error::Error::Reason(ReasonCode::TopicAliasInvalid))
+        ));
+        assert!(matches!(
+            PayloadFormatIndicator::decode(&mut Bytes::from_static(&[0x02])),
+            Err(crate::error::Error::Reason(ReasonCode::ProtocolError))
+        ));
 
         // Response Topic "a/+"
         assert!(matches!(

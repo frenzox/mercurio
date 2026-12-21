@@ -5,9 +5,6 @@
 
 use core::fmt;
 
-#[cfg(not(feature = "std"))]
-use alloc::vec::Vec;
-
 /// Maximum topic name/filter length in bytes (UTF-8 encoded).
 pub const MAX_TOPIC_LENGTH: usize = 65535;
 
@@ -87,8 +84,7 @@ impl fmt::Display for TopicValidationError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for TopicValidationError {}
+impl core::error::Error for TopicValidationError {}
 
 /// Validate a topic name for publishing.
 ///
@@ -147,20 +143,27 @@ pub fn validate_subscribe_filter(filter: &str) -> Result<(), TopicValidationErro
 
     if filter.starts_with(SHARED_PREFIX) {
         // The share name can't hold wildcards [MQTT-4.8.2-2], and the topic
-        // filter after it must be valid on its own
+        // filter after it must be a valid non-shared topic filter
         let (share_name, topic_filter) = parse_shared_subscription(filter)
             .ok_or(TopicValidationError::InvalidSharedSubscription)?;
         if share_name.is_empty() || share_name.contains(['+', '#']) {
             return Err(TopicValidationError::InvalidSharedSubscription);
         }
-        return validate_subscribe_filter(topic_filter);
+        return validate_topic_filter(topic_filter);
     }
 
-    let levels: Vec<&str> = filter.split('/').collect();
+    validate_topic_filter(filter)
+}
 
-    for (i, level) in levels.iter().enumerate() {
+/// Validates a non-shared topic filter (after any outer `$share/{name}/` has
+/// been stripped) without heap allocation.
+fn validate_topic_filter(filter: &str) -> Result<(), TopicValidationError> {
+    validate_common(filter)?;
+
+    let mut levels = filter.split('/').peekable();
+    while let Some(level) = levels.next() {
         // Check single-level wildcard (+)
-        if level.contains('+') && *level != "+" {
+        if level.contains('+') && level != "+" {
             // + must be the entire level, not mixed with other characters
             return Err(TopicValidationError::InvalidSingleLevelWildcard);
         }
@@ -168,11 +171,11 @@ pub fn validate_subscribe_filter(filter: &str) -> Result<(), TopicValidationErro
         // Check multi-level wildcard (#)
         if level.contains('#') {
             // # must be the entire level
-            if *level != "#" {
+            if level != "#" {
                 return Err(TopicValidationError::InvalidMultiLevelWildcard);
             }
             // # must be the last level
-            if i != levels.len() - 1 {
+            if levels.peek().is_some() {
                 return Err(TopicValidationError::InvalidMultiLevelWildcard);
             }
         }
@@ -280,6 +283,9 @@ mod tests {
         assert_eq!(parse_shared_subscription("jobs/#"), None);
 
         assert!(validate_subscribe_filter("$share/workers/jobs/#").is_ok());
+        // A nested `$share/` inside the inner filter is treated as a literal
+        // topic filter, not recursively parsed as a second shared subscription.
+        assert!(validate_subscribe_filter("$share/workers/$share/inner").is_ok());
         for invalid in [
             "$share/workers",
             "$share//jobs",

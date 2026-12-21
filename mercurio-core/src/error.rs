@@ -38,10 +38,10 @@ impl fmt::Display for Error {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for Error {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl core::error::Error for Error {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
+            #[cfg(feature = "std")]
             Error::Io(e) => Some(e),
             Error::Encode(e) => Some(e),
             _ => None,
@@ -101,6 +101,14 @@ pub enum EncodeError {
     /// A packet the protocol version doesn't have, such as AUTH in MQTT
     /// 3.x, or a CONNECT for another version than it names.
     UnsupportedVersion(PacketType, ProtocolVersion),
+    /// CONNACK Session Present set on a non-Success return/reason code or in
+    /// MQTT 3.1.
+    InvalidSessionPresent,
+    /// A PUBLISH with an empty topic name and no Topic Alias property.
+    EmptyTopic,
+    /// A shared subscription (`$share/...`) with the No Local option set
+    /// [MQTT-3.8.3-4].
+    NoLocalOnSharedSubscription,
 }
 
 impl fmt::Display for EncodeError {
@@ -125,9 +133,20 @@ impl fmt::Display for EncodeError {
             EncodeError::UnsupportedVersion(packet_type, version) => {
                 write!(f, "{packet_type:?} can't be encoded for {version}")
             }
+            EncodeError::InvalidSessionPresent => {
+                write!(f, "CONNACK session present cannot be set here")
+            }
+            EncodeError::EmptyTopic => {
+                write!(
+                    f,
+                    "PUBLISH topic name cannot be empty without a topic alias"
+                )
+            }
+            EncodeError::NoLocalOnSharedSubscription => {
+                write!(f, "no_local cannot be set on a shared subscription")
+            }
         }
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for EncodeError {}
+impl core::error::Error for EncodeError {}
