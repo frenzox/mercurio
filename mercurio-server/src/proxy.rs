@@ -44,9 +44,30 @@ fn parse_v1(line: &[u8]) -> Result<Option<SocketAddr>> {
     let fields: Vec<&str> = line.split(' ').collect();
     match fields[..] {
         ["PROXY", "UNKNOWN", ..] => Ok(None),
-        ["PROXY", "TCP4" | "TCP6", source, _, port, _] => {
+        [
+            "PROXY",
+            proto @ ("TCP4" | "TCP6"),
+            source,
+            dest,
+            src_port,
+            dst_port,
+        ] => {
             let ip: IpAddr = source.parse().map_err(|_| invalid("bad source address"))?;
-            let port: u16 = port.parse().map_err(|_| invalid("bad source port"))?;
+            let dest_ip: IpAddr = dest
+                .parse()
+                .map_err(|_| invalid("bad destination address"))?;
+            let matches_family = match proto {
+                "TCP4" => ip.is_ipv4() && dest_ip.is_ipv4(),
+                "TCP6" => ip.is_ipv6() && dest_ip.is_ipv6(),
+                _ => false,
+            };
+            if !matches_family {
+                return Err(invalid("PROXY address family mismatch"));
+            }
+            let port: u16 = src_port.parse().map_err(|_| invalid("bad source port"))?;
+            let _dst_port: u16 = dst_port
+                .parse()
+                .map_err(|_| invalid("bad destination port"))?;
             Ok(Some(SocketAddr::new(ip, port)))
         }
         _ => Err(invalid("malformed PROXY header")),
@@ -70,18 +91,24 @@ async fn read_v2<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Option<SocketAd
         _ => return Err(invalid("unknown PROXY command")),
     }
     let source = match family >> 4 {
-        1 if addresses.len() >= 12 => {
+        0 | 3 => return Ok(None),
+        1 => {
+            if addresses.len() < 12 {
+                return Err(invalid("truncated IPv4 PROXY v2 header"));
+            }
             let ip: [u8; 4] = addresses[..4].try_into().unwrap();
             let port = u16::from_be_bytes([addresses[8], addresses[9]]);
             SocketAddr::new(Ipv4Addr::from(ip).into(), port)
         }
-        2 if addresses.len() >= 36 => {
+        2 => {
+            if addresses.len() < 36 {
+                return Err(invalid("truncated IPv6 PROXY v2 header"));
+            }
             let ip: [u8; 16] = addresses[..16].try_into().unwrap();
             let port = u16::from_be_bytes([addresses[32], addresses[33]]);
             SocketAddr::new(Ipv6Addr::from(ip).into(), port)
         }
-        // Unix sockets and unspecified families have no IP address
-        _ => return Ok(None),
+        _ => return Err(invalid("unknown PROXY v2 address family")),
     };
     Ok(Some(source))
 }
@@ -155,6 +182,15 @@ mod tests {
         let mut long = b"PROXY TCP4 ".to_vec();
         long.resize(200, b'1');
         let (header, _) = read(&long).await;
+        assert!(header.is_err());
+
+        // Family mismatch in v1
+        let (header, _) = read(b"PROXY TCP4 2001:db8::1 198.51.100.1 56324 1883\r\n").await;
+        assert!(header.is_err());
+        // Truncated IPv4 v2 header
+        let mut trunc = super::V2_SIGNATURE.to_vec();
+        trunc.extend_from_slice(&[0x21, 0x11, 0x00, 0x04, 192, 0, 2, 1]);
+        let (header, _) = read(&trunc).await;
         assert!(header.is_err());
     }
 }

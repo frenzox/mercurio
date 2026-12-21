@@ -2,8 +2,8 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     net::SocketAddr,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -32,12 +32,12 @@ use mercurio_core::{
 
 use crate::error::Result;
 use mercurio_packets::{
+    ControlPacket,
     auth::{AuthPacket, AuthProperties},
     connack::{ConnAckPacket, ConnAckProperties},
     connect::ConnectPacket,
     pingresp::PingRespPacket,
     publish::PublishProperties,
-    ControlPacket,
 };
 
 use crate::{
@@ -604,7 +604,7 @@ impl Session {
 
     /// Starts keeping the queue's QoS 1 and 2 messages in storage, unless
     /// it does already. With `recorded`, those queued are there already.
-    pub(crate) fn start_queue_journal(&self, journal: crate::writer::Writer, recorded: bool) {
+    pub(crate) fn start_queue_journal(&self, journal: crate::writer::Journal, recorded: bool) {
         self.shared.queue.start_journal(journal, recorded);
     }
 
@@ -665,39 +665,49 @@ impl Session {
         packet: AuthPacket,
         chain: &Chain,
     ) -> Result<Option<ControlPacket>> {
-        let mut session = self.shared.state.lock().await;
-
-        // Every AUTH must name the method the connection was authenticated
-        // with [MQTT-4.12.1-1]
-        let connect_method = session.client.authentication_method.clone();
-        let method_name = packet.properties.auth_method.as_ref().map(|m| &m.value);
-        let Some(method) = connect_method.filter(|m| Some(m) == method_name) else {
-            return Err(ReasonCode::ProtocolError.into());
+        // Take the exchange out before awaiting the plugin so the session lock
+        // is never held across external auth I/O.
+        let (method, mut exchange) = {
+            let mut session = self.shared.state.lock().await;
+            // Every AUTH must name the method the connection was authenticated
+            // with [MQTT-4.12.1-1]
+            let connect_method = session.client.authentication_method.clone();
+            let method_name = packet.properties.auth_method.as_ref().map(|m| &m.value);
+            let Some(method) = connect_method.filter(|m| Some(m) == method_name) else {
+                return Err(ReasonCode::ProtocolError.into());
+            };
+            let exchange = match packet.reason {
+                ReasonCode::ReAuthenticate => {
+                    let client = session.client_info();
+                    let Some(exchange) = chain.begin_auth(&client, &method) else {
+                        return Err(ReasonCode::BadAuthenticationMethod.into());
+                    };
+                    exchange
+                }
+                ReasonCode::ContinueAuthentication => {
+                    // Only valid while a re-authentication is in progress
+                    let Some(exchange) = session.auth_exchange.take() else {
+                        return Err(ReasonCode::ProtocolError.into());
+                    };
+                    exchange
+                }
+                _ => return Err(ReasonCode::ProtocolError.into()),
+            };
+            (method, exchange)
         };
+
         let data = packet.properties.auth_data.map(|d| d.value);
+        let result = chain.step(&mut exchange, data.as_ref()).await;
 
-        let result = match packet.reason {
-            ReasonCode::ReAuthenticate => {
-                let client = session.client_info();
-                let Some(mut exchange) = chain.begin_auth(&client, &method) else {
-                    return Err(ReasonCode::BadAuthenticationMethod.into());
-                };
-                let result = chain.step(&mut exchange, data.as_ref()).await;
-                session.auth_exchange = Some(exchange);
-                result
-            }
-            ReasonCode::ContinueAuthentication => {
-                // Only valid while a re-authentication is in progress
-                let Some(exchange) = session.auth_exchange.as_mut() else {
-                    return Err(ReasonCode::ProtocolError.into());
-                };
-                chain.step(exchange, data.as_ref()).await
-            }
-            _ => return Err(ReasonCode::ProtocolError.into()),
-        };
-
+        let mut session = self.shared.state.lock().await;
         match result {
             AuthResult::Success { username, data } => {
+                // Re-authentication must not switch to a different security
+                // principal than the session owner.
+                if username != session.owner.username {
+                    session.auth_exchange = None;
+                    return Err(ReasonCode::NotAuthorized.into());
+                }
                 session.auth_exchange = None;
                 session.verified_user = username;
                 // An AUTH with properties names its method [MQTT-3.15.2-1]
@@ -710,14 +720,17 @@ impl Session {
                     },
                 })))
             }
-            AuthResult::Continue(challenge) => Ok(Some(ControlPacket::Auth(AuthPacket {
-                reason: ReasonCode::ContinueAuthentication,
-                properties: AuthProperties {
-                    auth_method: Some(AuthenticationMethod::new(method)),
-                    auth_data: Some(AuthenticationData::new(challenge)),
-                    ..Default::default()
-                },
-            }))),
+            AuthResult::Continue(challenge) => {
+                session.auth_exchange = Some(exchange);
+                Ok(Some(ControlPacket::Auth(AuthPacket {
+                    reason: ReasonCode::ContinueAuthentication,
+                    properties: AuthProperties {
+                        auth_method: Some(AuthenticationMethod::new(method)),
+                        auth_data: Some(AuthenticationData::new(challenge)),
+                        ..Default::default()
+                    },
+                })))
+            }
             AuthResult::Failed {
                 reason,
                 reason_string,
