@@ -34,6 +34,7 @@ pub use event::{
 pub use mercurio_packets::subscribe::{RetainHandling, SubscriptionOptions};
 pub use options::{
     Authenticator, Backoff, ConnectOptions, MessageProperties, RequestOptions, Will,
+    DEFAULT_MAX_PENDING_EVENTS, DEFAULT_MAX_PENDING_EVENT_BYTES,
 };
 pub use scram::ScramSha256;
 

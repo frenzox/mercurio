@@ -466,3 +466,44 @@ async fn reconnection_backs_off() {
         "{gaps:?}"
     );
 }
+
+#[tokio::test]
+async fn max_reconnect_attempts_stops_the_client() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    // Accept the initial connection, then close the listener so reconnects fail
+    let broker = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_packet(&mut socket).await;
+        socket
+            .write_all(&[0x20, 0x03, 0x00, 0x00, 0x00])
+            .await
+            .unwrap();
+        drop(socket);
+        drop(listener);
+    });
+    let client = MqttClient::connect(
+        ConnectOptions::new("127.0.0.1", port)
+            .client_id("c-limit")
+            .keep_alive(0)
+            .reconnect(Duration::from_millis(10))
+            .max_reconnect_attempts(2),
+    )
+    .await
+    .unwrap();
+    broker.await.unwrap();
+
+    let events = events_until_none(&client).await;
+    assert!(
+        matches!(events.first(), Some(Event::Disconnected { .. })),
+        "{events:?}"
+    );
+    assert!(
+        matches!(
+            events.last(),
+            Some(Event::Stopped { error, .. })
+                if matches!(error.as_ref(), ClientError::ReconnectLimitExceeded { attempts: 2 })
+        ),
+        "{events:?}"
+    );
+}
