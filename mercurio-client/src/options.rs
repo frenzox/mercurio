@@ -77,6 +77,14 @@ impl Backoff {
     }
 }
 
+/// Default maximum number of incoming events buffered while waiting for an
+/// in-flight request's response.
+pub const DEFAULT_MAX_PENDING_EVENTS: usize = 4096;
+
+/// Default maximum buffered bytes of incoming events while waiting for an
+/// in-flight request's response (16 MiB).
+pub const DEFAULT_MAX_PENDING_EVENT_BYTES: usize = 16 * 1024 * 1024;
+
 /// How long a write may take without a keep-alive to bound it
 const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -440,6 +448,9 @@ pub struct ConnectOptions {
     pub(crate) tls: TlsOptions,
     pub(crate) reconnect_delay: Option<Duration>,
     pub(crate) reconnect_max: Option<Duration>,
+    pub(crate) max_reconnect_attempts: Option<usize>,
+    pub(crate) max_pending_events: usize,
+    pub(crate) max_pending_event_bytes: usize,
     pub(crate) write_timeout: Option<Duration>,
     pub(crate) manual_acks: bool,
     pub(crate) resubscribe: bool,
@@ -479,6 +490,9 @@ impl std::fmt::Debug for ConnectOptions {
             .field("tls", &self.tls)
             .field("reconnect_delay", &self.reconnect_delay)
             .field("reconnect_max", &self.reconnect_max)
+            .field("max_reconnect_attempts", &self.max_reconnect_attempts)
+            .field("max_pending_events", &self.max_pending_events)
+            .field("max_pending_event_bytes", &self.max_pending_event_bytes)
             .field("write_timeout", &self.write_timeout)
             .field("manual_acks", &self.manual_acks)
             .field("resubscribe", &self.resubscribe)
@@ -560,6 +574,16 @@ impl ConnectOptions {
                 "maximum_packet_size must be at least 1".into(),
             ));
         }
+        if self.max_pending_events == 0 {
+            return Err(ClientError::InvalidArgument(
+                "max_pending_events must be at least 1".into(),
+            ));
+        }
+        if self.max_pending_event_bytes == 0 {
+            return Err(ClientError::InvalidArgument(
+                "max_pending_event_bytes must be at least 1".into(),
+            ));
+        }
         if self.authenticator.is_some() && !self.protocol_version.supports_reason_codes() {
             return Err(ClientError::InvalidArgument(
                 "enhanced authentication requires MQTT 5".into(),
@@ -609,6 +633,9 @@ impl ConnectOptions {
             tls: TlsOptions::default(),
             reconnect_delay: None,
             reconnect_max: None,
+            max_reconnect_attempts: None,
+            max_pending_events: DEFAULT_MAX_PENDING_EVENTS,
+            max_pending_event_bytes: DEFAULT_MAX_PENDING_EVENT_BYTES,
             write_timeout: None,
             manual_acks: false,
             resubscribe: false,
@@ -825,6 +852,36 @@ impl ConnectOptions {
     /// Longest wait between reconnection attempts, 60 seconds unless set.
     pub fn reconnect_max(mut self, max: Duration) -> Self {
         self.reconnect_max = Some(max);
+        self
+    }
+
+    /// Maximum consecutive failed reconnection attempts before giving up with
+    /// [`ClientError::ReconnectLimitExceeded`]. Unlimited when unset.
+    pub fn max_reconnect_attempts(mut self, attempts: usize) -> Self {
+        self.max_reconnect_attempts = Some(attempts);
+        self
+    }
+
+    /// Maximum number of incoming events buffered while an in-flight request
+    /// waits for the broker's answer (default [`DEFAULT_MAX_PENDING_EVENTS`]).
+    ///
+    /// Under pressure, buffered QoS 0 messages are dropped first. If QoS 1 or 2
+    /// messages still exceed this bound, the client disconnects with
+    /// [`DisconnectReason::BufferOverflow`](crate::DisconnectReason::BufferOverflow)
+    /// rather than silently dropping QoS 1/2 deliveries.
+    pub fn max_pending_events(mut self, max: usize) -> Self {
+        self.max_pending_events = max;
+        self
+    }
+
+    /// Maximum total bytes of incoming events buffered while an in-flight
+    /// request waits for the broker's answer (default
+    /// [`DEFAULT_MAX_PENDING_EVENT_BYTES`], 16 MiB).
+    ///
+    /// See [`max_pending_events`](Self::max_pending_events) for overflow
+    /// handling.
+    pub fn max_pending_event_bytes(mut self, bytes: usize) -> Self {
+        self.max_pending_event_bytes = bytes;
         self
     }
 

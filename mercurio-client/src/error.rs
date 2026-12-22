@@ -99,6 +99,10 @@ pub enum ClientError {
     #[error("Client disconnected")]
     Disconnected,
 
+    /// Reconnecting stopped after reaching [`ConnectOptions::max_reconnect_attempts`](crate::ConnectOptions::max_reconnect_attempts).
+    #[error("Reconnection limit exceeded after {attempts} attempts")]
+    ReconnectLimitExceeded { attempts: usize },
+
     /// The client has stopped for good, after
     /// [`disconnect`](crate::MqttClient::disconnect) or after giving up on
     /// reconnecting, so the request couldn't be sent.

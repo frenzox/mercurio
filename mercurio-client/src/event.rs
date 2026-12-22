@@ -99,6 +99,12 @@ pub enum DisconnectReason {
 
     /// Protocol error.
     ProtocolError(String),
+
+    /// Incoming messages held while waiting on an in-flight request exceeded
+    /// `max_pending_events` or `max_pending_event_bytes` even after dropping
+    /// QoS 0 messages; the client disconnected to bound memory without
+    /// silently dropping QoS 1/2 messages.
+    BufferOverflow,
 }
 
 /// What the broker settled for a connection in its CONNACK, with each

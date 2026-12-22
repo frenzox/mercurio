@@ -565,6 +565,11 @@ impl MqttClient {
             authenticator: options.authenticator.clone(),
             reauthentication: None,
             pending_events: VecDeque::new(),
+            pending_event_bytes: 0,
+            max_pending_events: options.max_pending_events,
+            max_pending_event_bytes: options.max_pending_event_bytes,
+            pending_overflowed: false,
+            qos0_drop_warned: false,
             manual_acks: options.manual_acks,
             unacknowledged: VecDeque::new(),
             next_delivery: 0,
@@ -650,7 +655,9 @@ impl MqttClient {
                             // Emit Reconnected before looping back so any held
                             // events and the next Disconnected stay balanced
                             state.deliver(Event::Reconnected { session_present });
-                            for event in std::mem::take(&mut state.pending_events) {
+                            let flushed = std::mem::take(&mut state.pending_events);
+                            state.pending_event_bytes = 0;
+                            for event in flushed {
                                 state.deliver(event);
                             }
                             reason = lost;
@@ -1014,22 +1021,56 @@ impl MqttClient {
     /// Receive the next event from the broker.
     /// Returns None if the client is disconnected.
     ///
-    /// Up to 256 events wait for the application. Once that many are
-    /// waiting, the client stops reading from the broker, which holds
-    /// further messages back (and with them, over TCP, its publishers),
-    /// until the application takes events again. Meanwhile the client keeps
-    /// sending keep-alive pings and requests, so a slow reader stays
-    /// connected. While one of its requests (a QoS 1 or 2 publish, a
-    /// subscription, an unsubscription, a re-authentication) waits for the
-    /// broker's answer, it reads on and holds the messages that arrive
-    /// before the answer, so awaiting a publish between two calls to `recv`
-    /// can't deadlock. No message is dropped while the client lives. With
-    /// [`manual_acks`](ConnectOptions::manual_acks), the QoS 1 and 2
-    /// messages held that way stay within the Receive Maximum the client
-    /// announced, as the broker sends no more before some are acknowledged.
+    /// Up to 256 events wait in the channel for the application. Once that many
+    /// are waiting, the client stops reading from the broker, which holds
+    /// further messages back (and with them, over TCP, its publishers), until
+    /// the application takes events again. Meanwhile the client keeps sending
+    /// keep-alive pings and requests, so a slow reader stays connected. While
+    /// one of its requests (a QoS 1 or 2 publish, a subscription, an
+    /// unsubscription, a re-authentication) waits for the broker's answer, it
+    /// reads on and buffers incoming messages up to
+    /// [`max_pending_events`](ConnectOptions::max_pending_events) and
+    /// [`max_pending_event_bytes`](ConnectOptions::max_pending_event_bytes), so
+    /// awaiting a publish between two calls to `recv` cannot deadlock. If that
+    /// high-water bound is exceeded, buffered QoS 0 messages are dropped first;
+    /// if QoS 1 or 2 messages still exceed the bound, the client disconnects
+    /// with [`DisconnectReason::BufferOverflow`] rather than silently dropping
+    /// QoS 1/2 messages. With [`manual_acks`](ConnectOptions::manual_acks),
+    /// QoS 1 and 2 messages held that way also stay within the Receive Maximum
+    /// the client announced.
     pub async fn recv(&self) -> Option<Event> {
         let mut rx = self.event_rx.lock().await;
         rx.recv().await
+    }
+}
+
+/// Estimated memory bytes held by a buffered [`Event`].
+fn event_bytes(event: &Event) -> usize {
+    const USER_PROPERTY_OVERHEAD: usize = 48;
+    match event {
+        Event::Message {
+            topic,
+            payload,
+            properties,
+            ..
+        } => {
+            let prop_bytes = properties.content_type.as_ref().map_or(0, String::len)
+                + properties.response_topic.as_ref().map_or(0, String::len)
+                + properties.correlation_data.as_ref().map_or(0, Bytes::len)
+                + properties
+                    .user_properties
+                    .iter()
+                    .fold(0usize, |acc, (k, v)| {
+                        acc.saturating_add(k.len())
+                            .saturating_add(v.len())
+                            .saturating_add(USER_PROPERTY_OVERHEAD)
+                    });
+            topic
+                .len()
+                .saturating_add(payload.len())
+                .saturating_add(prop_bytes)
+        }
+        _ => 0,
     }
 }
 
@@ -1141,7 +1182,7 @@ struct Session {
 /// elsewhere doesn't want it back.
 fn should_reconnect(reason: &DisconnectReason) -> bool {
     match reason {
-        DisconnectReason::ClientInitiated => false,
+        DisconnectReason::ClientInitiated | DisconnectReason::BufferOverflow => false,
         DisconnectReason::ServerInitiated { reason, .. } => !matches!(
             reason,
             ReasonCode::SessionTakenOver | ReasonCode::UseAnotherServer | ReasonCode::ServerMoved
@@ -1208,6 +1249,14 @@ struct EventLoop {
     reauthentication: Option<oneshot::Sender<Result<()>>>,
     /// Events that didn't fit in the event channel, oldest first
     pending_events: VecDeque<Event>,
+    /// Total accounted bytes currently buffered in `pending_events`.
+    pending_event_bytes: usize,
+    max_pending_events: usize,
+    max_pending_event_bytes: usize,
+    /// Set when a QoS 1/2 message exceeds pending limits even after shedding QoS 0.
+    pending_overflowed: bool,
+    /// Whether we already logged QoS 0 shedding during the current pressure episode.
+    qos0_drop_warned: bool,
     /// QoS 1 and 2 messages are acknowledged when the application says
     manual_acks: bool,
     /// With manual acknowledgement, the QoS 1 and 2 messages delivered on
@@ -1499,7 +1548,25 @@ impl EventLoop {
                     warn!("Error handling packet: {}", e);
                     None
                 }
-                Ok(()) => None,
+                Ok(()) => {
+                    if std::mem::take(&mut self.pending_overflowed) {
+                        warn!(
+                            "Client pending event buffer exceeded limits ({} events / {} bytes) \
+                             with QoS 1/2 backlog; disconnecting",
+                            self.max_pending_events, self.max_pending_event_bytes
+                        );
+                        let _ = self
+                            .connection
+                            .write_packet(ControlPacket::Disconnect(DisconnectPacket {
+                                reason: ReasonCode::UnspecifiedError,
+                                properties: None,
+                            }))
+                            .await;
+                        Some(DisconnectReason::BufferOverflow)
+                    } else {
+                        None
+                    }
+                }
             },
             Ok(None) => {
                 info!("Connection closed by server");
@@ -1588,7 +1655,10 @@ impl EventLoop {
     }
 
     /// Hands an event to the application, or holds it while the event
-    /// channel is full.
+    /// channel is full. Enforces `max_pending_events` and
+    /// `max_pending_event_bytes` on incoming messages by shedding QoS 0
+    /// messages first and flagging `pending_overflowed` if QoS 1/2 still
+    /// cannot fit.
     fn deliver(&mut self, event: Event) {
         if let Some(held) = &mut self.held {
             held.push_back(event);
@@ -1596,11 +1666,79 @@ impl EventLoop {
         }
         if self.pending_events.is_empty() {
             match self.event_tx.try_send(event) {
-                Ok(()) | Err(TrySendError::Closed(_)) => {}
-                Err(TrySendError::Full(event)) => self.pending_events.push_back(event),
+                Ok(()) | Err(TrySendError::Closed(_)) => {
+                    self.qos0_drop_warned = false;
+                }
+                Err(TrySendError::Full(event)) => self.push_pending(event),
             }
         } else {
+            self.push_pending(event);
+        }
+    }
+
+    fn push_pending(&mut self, event: Event) {
+        let is_message = matches!(event, Event::Message { .. });
+        if !is_message {
+            // Always keep lifecycle events (Disconnected, Reconnected, Stopped, etc.)
             self.pending_events.push_back(event);
+            return;
+        }
+        let incoming_bytes = event_bytes(&event);
+        let incoming_qos0 = matches!(
+            event,
+            Event::Message {
+                qos: QoS::AtMostOnce,
+                ..
+            }
+        );
+
+        // Under pressure, shed buffered QoS 0 messages first (oldest first).
+        while self.pending_events.len() >= self.max_pending_events
+            || self.pending_event_bytes.saturating_add(incoming_bytes)
+                > self.max_pending_event_bytes
+        {
+            let Some(pos) = self.pending_events.iter().position(|e| {
+                matches!(
+                    e,
+                    Event::Message {
+                        qos: QoS::AtMostOnce,
+                        ..
+                    }
+                )
+            }) else {
+                break;
+            };
+            if let Some(dropped) = self.pending_events.remove(pos) {
+                self.pending_event_bytes = self
+                    .pending_event_bytes
+                    .saturating_sub(event_bytes(&dropped));
+                if !self.qos0_drop_warned {
+                    warn!(
+                        "Client pending event buffer reached limit; dropping QoS 0 messages \
+                         under pressure"
+                    );
+                    self.qos0_drop_warned = true;
+                }
+            }
+        }
+
+        let fits = self.pending_events.len() < self.max_pending_events
+            && self.pending_event_bytes.saturating_add(incoming_bytes)
+                <= self.max_pending_event_bytes;
+        if fits {
+            self.pending_event_bytes = self.pending_event_bytes.saturating_add(incoming_bytes);
+            self.pending_events.push_back(event);
+        } else if incoming_qos0 {
+            if !self.qos0_drop_warned {
+                warn!(
+                    "Client pending event buffer reached limit; dropping QoS 0 messages \
+                     under pressure"
+                );
+                self.qos0_drop_warned = true;
+            }
+        } else {
+            // Do not silently drop QoS 1/2: trigger BufferOverflow disconnect.
+            self.pending_overflowed = true;
         }
     }
 
@@ -1610,11 +1748,19 @@ impl EventLoop {
         match permit {
             Ok(permit) => {
                 if let Some(event) = self.pending_events.pop_front() {
+                    self.pending_event_bytes =
+                        self.pending_event_bytes.saturating_sub(event_bytes(&event));
+                    if self.pending_events.is_empty() {
+                        self.qos0_drop_warned = false;
+                    }
                     permit.send(event);
                 }
             }
             // The application is gone
-            Err(_) => self.pending_events.clear(),
+            Err(_) => {
+                self.pending_events.clear();
+                self.pending_event_bytes = 0;
+            }
         }
     }
 
@@ -1732,7 +1878,14 @@ impl EventLoop {
         backoff: &mut Backoff,
     ) -> std::result::Result<(Connection, Session), Option<ClientError>> {
         let event_tx = self.event_tx.clone();
+        let mut attempts = 0usize;
         loop {
+            if options
+                .max_reconnect_attempts
+                .is_some_and(|max| attempts >= max)
+            {
+                return Err(Some(ClientError::ReconnectLimitExceeded { attempts }));
+            }
             let wait = time::sleep(backoff.next_delay());
             tokio::pin!(wait);
             loop {
@@ -1771,6 +1924,7 @@ impl EventLoop {
                 }
             }
 
+            attempts = attempts.saturating_add(1);
             match MqttClient::open(options).await {
                 Ok(opened) => {
                     backoff.reset();
@@ -1780,7 +1934,7 @@ impl EventLoop {
                     error!("Broker refused to reconnect: {}", e);
                     return Err(Some(e));
                 }
-                Err(e) => warn!("Reconnecting failed: {}", e),
+                Err(e) => warn!("Reconnecting failed (attempt {}): {}", attempts, e),
             }
         }
     }
