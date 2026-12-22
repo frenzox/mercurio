@@ -26,6 +26,7 @@ use mercurio_server::plugin::{
     ready, Access, BoxFuture, ClientInfo, Credentials, Decision, Plugin, PluginKind, PluginStatus,
 };
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use tokio::sync::{OnceCell, Semaphore};
 use tracing::warn;
 use ureq::tls::{Certificate, ClientCert, PemItem, PrivateKey, RootCerts, TlsConfig};
@@ -46,14 +47,27 @@ const CACHE_LIMIT: usize = 10_000;
 /// `timeout_seconds`.
 const MAX_REQUESTS: usize = 32;
 
+/// Most unique in-flight requests tracked for deduplication before denying
+/// new distinct requests, bounding memory while waiting for `requests`.
+const MAX_IN_FLIGHT: usize = 1024;
+
 /// Shortest time between two warnings about failed requests, so a backend
 /// that is down does not flood the log.
 const WARN_INTERVAL: Duration = Duration::from_secs(10);
 
 type CacheKey = (Option<String>, String, String, u8);
 
-/// A URL and the body sent to it.
-type RequestKey = (String, String);
+/// Compact SHA-256 digest of a request's URL and JSON body.
+type RequestKey = [u8; 32];
+
+fn request_key(url: &str, body: &str) -> RequestKey {
+    let mut hasher = Sha256::new();
+    hasher.update((url.len() as u64).to_be_bytes());
+    hasher.update(url.as_bytes());
+    hasher.update((body.len() as u64).to_be_bytes());
+    hasher.update(body.as_bytes());
+    hasher.finalize().into()
+}
 
 type Answer = Arc<OnceCell<Option<bool>>>;
 
@@ -157,13 +171,30 @@ impl HttpAuth {
     /// checks made meanwhile wait for the same request. Returns whether this
     /// caller performed the request (so only one waiter updates caches).
     async fn allows(&self, url: &str, body: serde_json::Value) -> (Option<bool>, bool) {
-        let waiter = Waiter::join(&self.in_flight, (url.to_string(), body.to_string()));
+        let body = body.to_string();
+        let key = request_key(url, &body);
+        let Some(waiter) = Waiter::try_join(&self.in_flight, key) else {
+            if let Some(skipped) = self.failures.lock().unwrap().allow(Instant::now()) {
+                let skipped = match skipped {
+                    0 => String::new(),
+                    n => format!(" ({n} more failed since the last warning)"),
+                };
+                warn!(
+                    "Auth request to {} denied: too many unique in-flight requests ({MAX_IN_FLIGHT}){}",
+                    redacted_http_url(url),
+                    skipped
+                );
+            }
+            return (None, false);
+        };
+        let mut body = Some(body);
         let mut ran = false;
         let answer = *waiter
             .answer
             .get_or_init(|| {
                 ran = true;
-                self.request(url, waiter.key.1.clone())
+                let payload = body.take().unwrap_or_default();
+                self.request(url, payload)
             })
             .await;
         (answer, ran)
@@ -360,13 +391,26 @@ struct Waiter<'a> {
 }
 
 impl<'a> Waiter<'a> {
-    fn join(in_flight: &'a Mutex<HashMap<RequestKey, Answer>>, key: RequestKey) -> Self {
-        let answer = Arc::clone(in_flight.lock().unwrap().entry(key.clone()).or_default());
-        Self {
+    fn try_join(
+        in_flight: &'a Mutex<HashMap<RequestKey, Answer>>,
+        key: RequestKey,
+    ) -> Option<Self> {
+        let mut map = in_flight.lock().unwrap();
+        let answer = if let Some(existing) = map.get(&key) {
+            Arc::clone(existing)
+        } else {
+            if map.len() >= MAX_IN_FLIGHT {
+                return None;
+            }
+            let answer = Answer::default();
+            map.insert(key, Arc::clone(&answer));
+            answer
+        };
+        Some(Self {
             in_flight,
             key,
             answer,
-        }
+        })
     }
 }
 

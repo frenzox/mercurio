@@ -157,29 +157,51 @@ impl Publisher {
     }
 }
 
+/// Maximum number of MQTT 5 user properties allowed in a plugin message.
+pub(super) const MAX_USER_PROPERTIES: usize = 256;
+
+/// Estimated host-side overhead per `(String, String)` user property entry.
+pub(super) const USER_PROPERTY_OVERHEAD: usize = 48;
+
+/// Accounted byte size of a WIT `Message` (topic, payload, properties, and
+/// per-user-property overhead), or an error if property count or `limit` is exceeded.
+pub(super) fn check_message_limits(message: &Message, limit: usize) -> Result<usize, String> {
+    if message.user_properties.len() > MAX_USER_PROPERTIES {
+        return Err(format!(
+            "the message has {} user properties, more than the {MAX_USER_PROPERTIES} allowed",
+            message.user_properties.len()
+        ));
+    }
+    let user_props_size = message.user_properties.iter().fold(0usize, |acc, (k, v)| {
+        acc.saturating_add(k.len())
+            .saturating_add(v.len())
+            .saturating_add(USER_PROPERTY_OVERHEAD)
+    });
+    let size = message
+        .topic
+        .len()
+        .saturating_add(message.payload.len())
+        .saturating_add(message.content_type.as_ref().map_or(0, String::len))
+        .saturating_add(message.response_topic.as_ref().map_or(0, String::len))
+        .saturating_add(message.correlation_data.as_ref().map_or(0, Vec::len))
+        .saturating_add(user_props_size);
+    if size > limit {
+        return Err(format!(
+            "the message has {size} accounted bytes, more than the {limit} allowed"
+        ));
+    }
+    Ok(size)
+}
+
 /// Whether a plugin may publish `message`: a valid topic name not starting
-/// with `$`, and [`PUBLISH_SIZE`] bytes at most.
+/// with `$`, and [`PUBLISH_SIZE`] accounted bytes at most.
 fn check(message: &Message) -> Result<(), String> {
     let topic = &message.topic;
     if topic.starts_with('$') {
         return Err(format!("`{topic}`: plugins may not publish to `$` topics"));
     }
     validate_publish_topic(topic).map_err(|error| format!("`{topic}`: {error}"))?;
-    let size = topic.len()
-        + message.payload.len()
-        + message.content_type.as_ref().map_or(0, String::len)
-        + message.response_topic.as_ref().map_or(0, String::len)
-        + message.correlation_data.as_ref().map_or(0, Vec::len)
-        + message
-            .user_properties
-            .iter()
-            .map(|(key, value)| key.len() + value.len())
-            .sum::<usize>();
-    if size > PUBLISH_SIZE {
-        return Err(format!(
-            "the message has {size} bytes, more than the {PUBLISH_SIZE} allowed"
-        ));
-    }
+    check_message_limits(message, PUBLISH_SIZE)?;
     Ok(())
 }
 

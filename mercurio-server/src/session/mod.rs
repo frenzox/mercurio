@@ -275,10 +275,14 @@ struct State {
     incoming_qos2: HashSet<u16>,
     /// Topic names the client registered under an alias on this connection
     topic_aliases: HashMap<u16, String>,
+    /// Total bytes stored in `topic_aliases`
+    incoming_alias_bytes: usize,
     /// Highest alias the client may use, as advertised in CONNACK
     topic_alias_maximum: u16,
     /// Aliases this connection assigned to topics sent to the client
     outgoing_aliases: HashMap<String, u16>,
+    /// Total bytes stored in `outgoing_aliases`
+    outgoing_alias_bytes: usize,
     send_topic_aliases: bool,
     /// Highest QoS the client may use, as advertised in CONNACK
     maximum_qos: QoS,
@@ -397,8 +401,10 @@ impl Session {
                     inflight: Inflight::default(),
                     incoming_qos2: HashSet::new(),
                     topic_aliases: HashMap::new(),
+                    incoming_alias_bytes: 0,
                     topic_alias_maximum: 0,
                     outgoing_aliases: HashMap::new(),
+                    outgoing_alias_bytes: 0,
                     send_topic_aliases: false,
                     maximum_qos: QoS::ExactlyOnce,
                     retain_available: true,
@@ -487,7 +493,9 @@ impl Session {
 
             // Topic aliases only live as long as the connection [MQTT-3.3.2-7]
             session.topic_aliases.clear();
+            session.incoming_alias_bytes = 0;
             session.outgoing_aliases.clear();
+            session.outgoing_alias_bytes = 0;
             session.auth_exchange = None;
             session.reauth_attempts.clear();
             session.send_topic_aliases = limits.send_topic_aliases;

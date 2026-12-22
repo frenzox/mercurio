@@ -445,12 +445,10 @@ impl Plugin for WasmPlugin {
             match action {
                 Some(wit::MessageAction::Keep) => MessageAction::Continue,
                 Some(wit::MessageAction::Replace(changed)) => {
-                    if changed.payload.len() > MAX_RETURN_BYTES {
+                    if let Err(reason) = publish::check_message_limits(&changed, MAX_RETURN_BYTES) {
                         tracing::warn!(
                             plugin = %self.settings.name,
-                            "Dropped replaced message of {} bytes (limit {})",
-                            changed.payload.len(),
-                            MAX_RETURN_BYTES
+                            "Dropped replaced message: {reason}"
                         );
                         return MessageAction::Drop;
                     }
