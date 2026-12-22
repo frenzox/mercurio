@@ -691,20 +691,28 @@ impl Session {
 }
 
 impl State {
+    /// Server-side cap on outgoing topic aliases per connection, independent of
+    /// the client's advertised `TopicAliasMaximum`.
+    const MAX_OUTGOING_TOPIC_ALIASES: usize = 1024;
+    /// Server-side byte cap on cached outgoing topic alias strings per connection.
+    const MAX_OUTGOING_TOPIC_ALIAS_BYTES: usize = 64 * 1024;
+
     /// Replaces the topic of an outgoing PUBLISH with an alias where the
-    /// client accepts them, assigning new aliases until its maximum is
-    /// reached. Only the copy sent is aliased: aliases end with the
-    /// connection, so a retransmission must carry the full topic. Returns
-    /// None if the packet is larger than the client accepts. A new alias
-    /// adds its property to a packet that still carries the topic, so it is
-    /// only assigned when that packet fits; otherwise the packet goes
+    /// client accepts them, assigning new aliases until its maximum (or the
+    /// server's per-connection cap) is reached. Only the copy sent is aliased:
+    /// aliases end with the connection, so a retransmission must carry the full
+    /// topic. Returns None if the packet is larger than the client accepts. A
+    /// new alias adds its property to a packet that still carries the topic, so
+    /// it is only assigned when that packet fits; otherwise the packet goes
     /// without one.
     fn apply_topic_alias(&mut self, publish: PublishPacket) -> Option<PublishPacket> {
-        let maximum = self
-            .client
-            .topic_alias_maximum
-            .filter(|_| self.send_topic_aliases)
-            .unwrap_or(0);
+        let maximum = usize::from(
+            self.client
+                .topic_alias_maximum
+                .filter(|_| self.send_topic_aliases)
+                .unwrap_or(0),
+        )
+        .min(Self::MAX_OUTGOING_TOPIC_ALIASES);
 
         let with_alias = |mut publish: PublishPacket, alias: u16| {
             publish
@@ -721,13 +729,19 @@ impl State {
                 publish.topic_name.clear();
                 publish
             }
-            None if self.outgoing_aliases.len() < usize::from(maximum) => {
+            None if self.outgoing_aliases.len() < maximum
+                && self
+                    .outgoing_alias_bytes
+                    .saturating_add(publish.topic_name.len())
+                    <= Self::MAX_OUTGOING_TOPIC_ALIAS_BYTES =>
+            {
                 let alias = self.outgoing_aliases.len() as u16 + 1;
                 let topic = publish.topic_name.clone();
                 let aliased = with_alias(publish.clone(), alias);
                 if self.too_big(&aliased) {
                     publish
                 } else {
+                    self.outgoing_alias_bytes += topic.len();
                     self.outgoing_aliases.insert(topic, alias);
                     aliased
                 }

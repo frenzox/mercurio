@@ -28,6 +28,7 @@ use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use mercurio_core::{
+    codec::Encoder,
     message::Message,
     properties::{AuthenticationData, AuthenticationMethod, ReasonString, ServerReference},
     protocol::ProtocolVersion,
@@ -2527,9 +2528,7 @@ where
                 Step::Read(packet) => match HotPacket::try_from(packet) {
                     Ok(packet) => {
                         let published = match &packet {
-                            HotPacket::Publish(p) => {
-                                Some(p.payload.as_ref().map_or(0, |p| p.len()))
-                            }
+                            HotPacket::Publish(p) => Some(publish_pacing_bytes(p)),
                             _ => None,
                         };
                         let flow = self.handle_hot(&session, &key, packet).await?;
@@ -2963,6 +2962,23 @@ enum Flow {
     /// A packet came in, so the keep-alive deadline starts over
     PacketHandled,
     Close,
+}
+
+/// Bytes charged to a client's publish-byte pacing bucket: payload plus
+/// MQTT 5 properties and per-user-property heap overhead.
+fn publish_pacing_bytes(publish: &PublishPacket) -> usize {
+    const USER_PROPERTY_OVERHEAD: usize = 48;
+    let payload = publish.payload.as_ref().map_or(0, |p| p.len());
+    let (props, user_prop_overhead) = publish.properties.as_ref().map_or((0, 0), |p| {
+        let overhead = p
+            .user_property
+            .as_ref()
+            .map_or(0, |v| v.len().saturating_mul(USER_PROPERTY_OVERHEAD));
+        (p.encoded_size(), overhead)
+    });
+    payload
+        .saturating_add(props)
+        .saturating_add(user_prop_overhead)
 }
 
 /// An instant no timer reaches, for waits too long to add to now.

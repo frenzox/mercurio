@@ -62,6 +62,8 @@ impl Session {
             .as_ref()
             .and_then(|p| p.topic_alias.as_ref())
             .map(|alias| alias.value);
+        /// Server-side byte cap on cached incoming topic alias strings per connection.
+        const MAX_INCOMING_TOPIC_ALIAS_BYTES: usize = 256 * 1024;
         if let Some(alias) = topic_alias {
             let mut session = self.shared.state.lock().await;
             if alias == 0 || alias > session.topic_alias_maximum {
@@ -74,6 +76,15 @@ impl Session {
                     None => return Err(ReasonCode::ProtocolError.into()),
                 }
             } else {
+                let prev_len = session.topic_aliases.get(&alias).map_or(0, String::len);
+                let new_total = session
+                    .incoming_alias_bytes
+                    .saturating_sub(prev_len)
+                    .saturating_add(packet.topic_name.len());
+                if new_total > MAX_INCOMING_TOPIC_ALIAS_BYTES {
+                    return Err(ReasonCode::TopicAliasInvalid.into());
+                }
+                session.incoming_alias_bytes = new_total;
                 session
                     .topic_aliases
                     .insert(alias, packet.topic_name.clone());

@@ -10,6 +10,7 @@ use tokio::sync::Notify;
 use tracing::warn;
 
 use mercurio_core::{
+    codec::Encoder,
     message::{unix_millis, Message},
     qos::QoS,
 };
@@ -476,8 +477,22 @@ fn drop_cause(qos: QoS) -> DropCause {
     }
 }
 
+/// Estimated heap overhead per MQTT 5 User Property `(String, String)` entry.
+const USER_PROPERTY_OVERHEAD: usize = 48;
+
 fn payload_size(message: &Message) -> usize {
-    message.payload.as_ref().map_or(0, |p| p.len())
+    let payload = message.payload.as_ref().map_or(0, |p| p.len());
+    let properties = message.properties.encoded_size();
+    let user_prop_overhead = message
+        .properties
+        .user_property
+        .as_ref()
+        .map_or(0, |props| {
+            props.len().saturating_mul(USER_PROPERTY_OVERHEAD)
+        });
+    payload
+        .saturating_add(properties)
+        .saturating_add(user_prop_overhead)
 }
 
 /// A session's subscription to one topic filter.
@@ -778,6 +793,33 @@ mod tests {
         queue.push(message(QoS::AtLeastOnce));
         assert_eq!(queue.state.lock().unwrap().messages.len(), 2);
         assert_eq!(queue.state.lock().unwrap().bytes, 14);
+    }
+
+    #[tokio::test]
+    async fn test_byte_limit_counts_mqtt5_properties_and_user_property_overhead() {
+        use mercurio_core::{message::MessageProperties, properties::UserProperty};
+
+        let queue = MessageQueue::new(QueueLimits {
+            max_bytes: Some(256),
+            ..Default::default()
+        });
+        let heavy = Message {
+            payload: Some(Bytes::from_static(b"x")),
+            properties: MessageProperties {
+                user_property: Some(vec![
+                    UserProperty::new("k".into(), "v".into()),
+                    UserProperty::new("k".into(), "v".into()),
+                    UserProperty::new("k".into(), "v".into()),
+                    UserProperty::new("k".into(), "v".into()),
+                    UserProperty::new("k".into(), "v".into()),
+                ]),
+                ..Default::default()
+            },
+            ..message(QoS::AtLeastOnce)
+        };
+        // 1 byte payload + 5 * (7 encoded + 48 overhead) = 276 > 256
+        assert!(!queue.push(heavy));
+        assert_eq!(queue.len(), 0);
     }
 
     #[tokio::test]
