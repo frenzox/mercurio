@@ -1549,7 +1549,9 @@ dependencies = [
  "clap",
  "getrandom 0.4.4",
  "http",
+ "http-body",
  "http-body-util",
+ "hyper",
  "jsonwebtoken",
  "libc",
  "mercurio-client",
@@ -1566,6 +1568,7 @@ dependencies = [
  "socket2",
  "subtle",
  "tokio",
+ "tokio-rustls",
  "toml",
  "tracing",
  "tracing-subscriber",
@@ -1573,6 +1576,7 @@ dependencies = [
  "wasmtime",
  "wasmtime-wasi",
  "wasmtime-wasi-http",
+ "webpki-roots",
  "zeroize",
 ]
 

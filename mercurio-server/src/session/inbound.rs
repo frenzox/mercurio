@@ -355,9 +355,14 @@ impl Session {
         let origin = match packet.retain {
             true => {
                 let identity = self.identity().await;
+                let mount_point = identity
+                    .connection
+                    .as_ref()
+                    .and_then(|c| c.mount_point.clone());
                 Some(Arc::new(MessageOrigin {
                     client_id: identity.client_id,
                     username: identity.username,
+                    mount_point,
                 }))
             }
             false => None,

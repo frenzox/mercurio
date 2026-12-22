@@ -155,7 +155,20 @@ const MIGRATIONS: &[fn(&Connection) -> rusqlite::Result<()>] = &[
     index_retained_expiry,
     key_by_mount_point,
     mark_share_groups,
+    add_origin_mount_point,
 ];
+
+/// Records the publisher's listener mount point on retained messages for
+/// identity-based `check_retain_source` authorization.
+fn add_origin_mount_point(conn: &Connection) -> rusqlite::Result<()> {
+    let has_column = conn
+        .prepare("SELECT origin_mount_point FROM retained_messages LIMIT 0")
+        .is_ok();
+    if !has_column {
+        conn.execute_batch("ALTER TABLE retained_messages ADD COLUMN origin_mount_point TEXT;")?;
+    }
+    Ok(())
+}
 
 /// Records which shared subscription a queued or in-flight message came
 /// through, so it can go to another member of the group.
@@ -679,35 +692,35 @@ fn retained_sql(exact: bool, inclusive: bool, bounded: bool) -> &'static str {
     match (exact, inclusive, bounded) {
         (true, _, _) => {
             "SELECT topic, payload, qos, dup, properties, expires_at,
-                    origin_client_id, origin_username
+                    origin_client_id, origin_username, origin_mount_point
              FROM retained_messages
              WHERE (expires_at IS NULL OR expires_at > ?1) AND topic = ?2
              ORDER BY topic LIMIT ?3"
         }
         (false, true, false) => {
             "SELECT topic, payload, qos, dup, properties, expires_at,
-                    origin_client_id, origin_username
+                    origin_client_id, origin_username, origin_mount_point
              FROM retained_messages
              WHERE (expires_at IS NULL OR expires_at > ?1) AND topic >= ?2
              ORDER BY topic LIMIT ?3"
         }
         (false, false, false) => {
             "SELECT topic, payload, qos, dup, properties, expires_at,
-                    origin_client_id, origin_username
+                    origin_client_id, origin_username, origin_mount_point
              FROM retained_messages
              WHERE (expires_at IS NULL OR expires_at > ?1) AND topic > ?2
              ORDER BY topic LIMIT ?3"
         }
         (false, true, true) => {
             "SELECT topic, payload, qos, dup, properties, expires_at,
-                    origin_client_id, origin_username
+                    origin_client_id, origin_username, origin_mount_point
              FROM retained_messages
              WHERE (expires_at IS NULL OR expires_at > ?1) AND topic >= ?2 AND topic < ?4
              ORDER BY topic LIMIT ?3"
         }
         (false, false, true) => {
             "SELECT topic, payload, qos, dup, properties, expires_at,
-                    origin_client_id, origin_username
+                    origin_client_id, origin_username, origin_mount_point
              FROM retained_messages
              WHERE (expires_at IS NULL OR expires_at > ?1) AND topic > ?2 AND topic < ?4
              ORDER BY topic LIMIT ?3"
@@ -781,6 +794,7 @@ fn retained_page(
                         Ok(Arc::new(MessageOrigin {
                             client_id,
                             username: row.get(7)?,
+                            mount_point: row.get(8)?,
                         }))
                     })
                     .transpose()?,
@@ -1361,8 +1375,8 @@ impl RetainedMessageStore for SqliteStore {
                 conn.prepare_cached(
                     "INSERT OR REPLACE INTO retained_messages
                      (topic, payload, qos, dup, properties, expires_at,
-                      origin_client_id, origin_username)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                      origin_client_id, origin_username, origin_mount_point)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 )?
                 .execute(params![
                     topic,
@@ -1373,6 +1387,7 @@ impl RetainedMessageStore for SqliteStore {
                     expires_at,
                     origin.map(|o| &o.client_id),
                     origin.and_then(|o| o.username.as_ref()),
+                    origin.and_then(|o| o.mount_point.as_ref()),
                 ])?;
                 Ok(existed)
             }

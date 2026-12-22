@@ -27,7 +27,9 @@ pub struct TlsConfig {
     /// against; requires `ca_path`. Every certificate of a client's chain
     /// below the CA must be covered by a CRL from its issuer, or the client
     /// is refused, unless `crl_end_entity_only` or `crl_allow_unknown`
-    /// relax it. CRLs past their next update are still used.
+    /// relax it. By default, CRLs past their `nextUpdate` fail startup and
+    /// reload (reload keeps the previous valid TLS configuration); set
+    /// `crl_allow_expired` to permit expired CRLs.
     pub crl_path: Option<String>,
     /// Check only the client's own certificate against `crl_path`, and
     /// not the intermediate CAs that issued it
@@ -35,6 +37,9 @@ pub struct TlsConfig {
     /// Accept certificates whose issuer has no CRL in `crl_path`, instead
     /// of refusing them as their revocation status is unknown
     pub crl_allow_unknown: bool,
+    /// Permit CRLs in `crl_path` whose `nextUpdate` timestamp has passed.
+    /// Off by default so a stale CRL fails closed on startup and reload.
+    pub crl_allow_expired: bool,
     /// Oldest TLS version accepted
     pub min_version: TlsVersion,
     /// Take the client's user name from its certificate, in place of the
@@ -67,6 +72,7 @@ setters!(TlsConfig {
     with_crl_path => crl_path: Some(String),
     with_crl_end_entity_only => crl_end_entity_only: bool,
     with_crl_allow_unknown => crl_allow_unknown: bool,
+    with_crl_allow_expired => crl_allow_expired: bool,
     with_min_version => min_version: TlsVersion,
     with_username_from_certificate => username_from_certificate: Some(CertificateName),
 });
@@ -82,6 +88,7 @@ impl TlsConfig {
             crl_path: None,
             crl_end_entity_only: false,
             crl_allow_unknown: false,
+            crl_allow_expired: false,
             min_version: TlsVersion::default(),
             username_from_certificate: None,
         }
@@ -96,12 +103,17 @@ impl TlsConfig {
     /// Reads the files and builds the rustls configuration they describe.
     pub fn server_config(&self) -> Result<Arc<ServerConfig>, TlsError> {
         let certificate_options = self.crl_path.is_some()
+            || self.crl_end_entity_only
+            || self.crl_allow_unknown
+            || self.crl_allow_expired
             || self.username_from_certificate.is_some()
             || !self.require_certificate;
         if self.ca_path.is_none() && certificate_options {
             return Err(TlsError::NeedsCa);
         }
-        if self.crl_path.is_none() && (self.crl_end_entity_only || self.crl_allow_unknown) {
+        if self.crl_path.is_none()
+            && (self.crl_end_entity_only || self.crl_allow_unknown || self.crl_allow_expired)
+        {
             return Err(TlsError::NeedsRevocationLists);
         }
         let certs = load_certs(&self.cert_path)?;
@@ -132,7 +144,7 @@ impl TlsConfig {
                 provider,
             );
             if let Some(crl_path) = &self.crl_path {
-                verifier = verifier.with_crls(load_crls(crl_path)?);
+                verifier = verifier.with_crls(load_crls(crl_path, self.crl_allow_expired)?);
             }
             if self.crl_end_entity_only {
                 verifier = verifier.only_check_end_entity_revocation();
@@ -256,7 +268,13 @@ fn load_certs(path: &str) -> Result<Vec<CertificateDer<'static>>, TlsError> {
 }
 
 /// Load certificate revocation lists from a PEM file.
-fn load_crls(path: &str) -> Result<Vec<CertificateRevocationListDer<'static>>, TlsError> {
+///
+/// Parses each CRL and, unless `allow_expired` is true, refuses any CRL whose
+/// `nextUpdate` timestamp is at or before the current system clock.
+fn load_crls(
+    path: &str,
+    allow_expired: bool,
+) -> Result<Vec<CertificateRevocationListDer<'static>>, TlsError> {
     let crls = CertificateRevocationListDer::pem_file_iter(path)
         .and_then(|crls| crls.collect::<Result<Vec<_>, _>>())
         .map_err(|source| TlsError::ReadRevocationLists {
@@ -268,6 +286,27 @@ fn load_crls(path: &str) -> Result<Vec<CertificateRevocationListDer<'static>>, T
         return Err(TlsError::NoRevocationLists {
             path: path.to_string(),
         });
+    }
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0i64, |d| d.as_secs() as i64);
+    for crl in &crls {
+        let (_, parsed) = x509_parser::parse_x509_crl(crl.as_ref()).map_err(|e| {
+            TlsError::InvalidRevocationList {
+                path: path.to_string(),
+                reason: e.to_string(),
+            }
+        })?;
+        if !allow_expired {
+            if let Some(next_update) = parsed.next_update() {
+                if next_update.timestamp() <= now {
+                    return Err(TlsError::ExpiredRevocationList {
+                        path: path.to_string(),
+                    });
+                }
+            }
+        }
     }
 
     Ok(crls)

@@ -3059,6 +3059,7 @@ async fn publish_will<St: MqttStore>(
         origin: Some(Arc::new(mercurio_core::message::MessageOrigin {
             client_id: key.client_id.clone(),
             username: owner_username,
+            mount_point: key.mount_point.clone(),
         })),
         share_group: None,
     };

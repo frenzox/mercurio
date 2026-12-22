@@ -284,6 +284,31 @@ pub fn prepare(config: &BridgeConfig, local: LocalConnector) -> Result<Bridge, S
     let remote_state_topic = state_topic
         .clone()
         .filter(|_| !config.notifications_local_only);
+    let tls_active =
+        config.tls.enabled || config.tls.ca_path.is_some() || config.tls.cert_path.is_some();
+    let has_credentials = config.username.is_some() || config.password.is_some();
+    if has_credentials && !tls_active {
+        let non_loopback: Vec<&str> = addresses
+            .iter()
+            .map(|(host, _)| host.as_str())
+            .filter(|host| {
+                !host.eq_ignore_ascii_case("localhost")
+                    && !host
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback())
+            })
+            .collect();
+        if !non_loopback.is_empty() {
+            warn!(
+                "Bridge `{}` sends MQTT credentials in plaintext to non-loopback host(s) {}; \
+                 enable [bridges.tls] (enabled = true, ca_path, or client cert) to protect \
+                 credentials on untrusted networks",
+                config.name,
+                non_loopback.join(", ")
+            );
+        }
+    }
+
     let remotes = addresses
         .into_iter()
         .map(|(host, port)| {

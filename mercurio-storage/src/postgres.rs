@@ -291,6 +291,10 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE queued_messages ADD COLUMN IF NOT EXISTS share_group TEXT;
     ALTER TABLE inflight_messages ADD COLUMN IF NOT EXISTS share_group TEXT;
 ",
+    // Listener mount point of the publisher of a retained message
+    "
+    ALTER TABLE retained_messages ADD COLUMN IF NOT EXISTS origin_mount_point TEXT;
+",
 ];
 
 /// The migration that creates the subscriptions table, after which
@@ -1866,6 +1870,7 @@ fn retained_from_row(row: &Row) -> Result<Message> {
             Ok(Arc::new(MessageOrigin {
                 client_id,
                 username: row.try_get("origin_username").col()?,
+                mount_point: row.try_get("origin_mount_point").col()?,
             }))
         })
         .transpose()?;
@@ -1897,7 +1902,7 @@ fn retained_from_row(row: &Row) -> Result<Message> {
 fn retained_sql(inclusive: bool, bounded: bool) -> String {
     format!(
         "SELECT topic, payload, qos, dup, properties, expires_at,
-                origin_client_id, origin_username
+                origin_client_id, origin_username, origin_mount_point
          FROM retained_messages
          WHERE topic {} $1 {} AND (expires_at IS NULL OR expires_at > $2)
          ORDER BY topic LIMIT $3",
@@ -1924,13 +1929,14 @@ impl RetainedMessageStore for PostgresStore {
             .prepare_cached(
                 "INSERT INTO retained_messages
                  (topic, payload, qos, dup, properties, expires_at, origin_client_id,
-                  origin_username)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                  origin_username, origin_mount_point)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
                  ON CONFLICT (topic) DO UPDATE SET
                  payload = EXCLUDED.payload, qos = EXCLUDED.qos, dup = EXCLUDED.dup,
                  properties = EXCLUDED.properties, expires_at = EXCLUDED.expires_at,
                  origin_client_id = EXCLUDED.origin_client_id,
-                 origin_username = EXCLUDED.origin_username
+                 origin_username = EXCLUDED.origin_username,
+                 origin_mount_point = EXCLUDED.origin_mount_point
                  RETURNING xmax <> 0",
             )
             .await
@@ -1948,6 +1954,7 @@ impl RetainedMessageStore for PostgresStore {
                     &msg.expires_at.map(expiry_to_i64),
                     &origin.map(|o| o.client_id.as_str()),
                     &origin.and_then(|o| o.username.as_deref()),
+                    &origin.and_then(|o| o.mount_point.as_deref()),
                 ],
             )
             .await
@@ -1976,7 +1983,7 @@ impl RetainedMessageStore for PostgresStore {
                 return self
                     .query(
                         "SELECT topic, payload, qos, dup, properties, expires_at,
-                                origin_client_id, origin_username
+                                origin_client_id, origin_username, origin_mount_point
                          FROM retained_messages
                          WHERE topic = $1 AND (expires_at IS NULL OR expires_at > $2)",
                         &[&topic, &now],

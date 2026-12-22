@@ -132,19 +132,18 @@ fn announced_session_expiry(client: &ClientSettings, limits: &Limits) -> Option<
 }
 
 /// The keep-alive the connection runs with: the client's own, unless it
-/// exceeds the server's maximum or disables keep-alive, in which case MQTT 5
-/// clients are told to use the maximum. MQTT 3.x has no way to tell them.
+/// exceeds the server's maximum or disables keep-alive (`0`), in which case
+/// the server enforces `max_keepalive` as a server-side idle deadline.
+/// MQTT 5 clients are told to use the capped value via CONNACK Server Keep
+/// Alive; MQTT 3.x has no way to advertise the cap, so it applies silently as
+/// a server-side timeout.
 pub(crate) fn effective_keepalive(
     requested: u16,
-    protocol_version: ProtocolVersion,
+    _protocol_version: ProtocolVersion,
     limits: &Limits,
 ) -> u16 {
     match limits.max_keepalive {
-        Some(max)
-            if protocol_version.supports_properties() && (requested == 0 || requested > max) =>
-        {
-            max
-        }
+        Some(max) if requested == 0 || requested > max => max,
         _ => requested,
     }
 }

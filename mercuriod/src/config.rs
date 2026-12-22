@@ -147,8 +147,9 @@ fn default_bridge_session_expiry() -> u32 {
 }
 
 /// TLS to the remote broker. A CA or a client certificate turns it on
-/// whatever `enabled` says, as `--cafile` does for recado and mercurioctl,
-/// so credentials never cross the network in the clear by mistake.
+/// whatever `enabled` says, as `--cafile` does for recado and mercurioctl.
+/// Setting `enabled = true`, `ca_path`, or a client cert is required to
+/// protect bridge credentials on untrusted networks.
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct BridgeTlsConfig {
@@ -1178,6 +1179,11 @@ pub struct TlsServerConfig {
     #[serde(default)]
     pub crl_allow_unknown: bool,
 
+    /// Permit CRLs in `crl_path` whose `nextUpdate` timestamp has passed.
+    /// Off by default so expired CRLs fail startup and reload.
+    #[serde(default)]
+    pub crl_allow_expired: bool,
+
     /// Oldest TLS version accepted: "1.2" or "1.3"
     #[serde(default)]
     pub min_version: MinTlsVersion,
@@ -1211,6 +1217,7 @@ impl Default for TlsServerConfig {
             crl_path: None,
             crl_end_entity_only: false,
             crl_allow_unknown: false,
+            crl_allow_expired: false,
             min_version: MinTlsVersion::default(),
             identity_as_username: false,
             subject_as_username: false,
@@ -1240,6 +1247,7 @@ impl TlsServerConfig {
         tls.crl_path = self.crl_path.clone();
         tls.crl_end_entity_only = self.crl_end_entity_only;
         tls.crl_allow_unknown = self.crl_allow_unknown;
+        tls.crl_allow_expired = self.crl_allow_expired;
         tls.min_version = match self.min_version {
             MinTlsVersion::Tls12 => TlsVersion::Tls12,
             MinTlsVersion::Tls13 => TlsVersion::Tls13,
