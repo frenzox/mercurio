@@ -18,10 +18,10 @@ use mercurio_server::server::{
 };
 use mercurio_server::tls::Tls;
 use mercurio_storage::{
-    MqttStore,
     memory::MemoryStore,
     postgres::{DatabaseLock, PostgresStore},
     sqlite::SqliteStore,
+    MqttStore,
 };
 use tokio::{net::TcpListener, signal};
 use tracing::{error, info};
@@ -1260,7 +1260,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_scram_logs_in_against_the_password_file() {
-        use crate::password_file::{User, write_users};
+        use crate::password_file::{write_users, User};
 
         let path = std::env::temp_dir().join(format!("mercuriod-scram-{}", std::process::id()));
         let path = path.to_str().unwrap();

@@ -1,7 +1,7 @@
 //! Shared utilities for recado.
 
 use clap::{Args, ValueEnum};
-use mercurio_client::{ConnectOptions, ProtocolVersion, QoS, Will, cli::ConnectArgs};
+use mercurio_client::{cli::ConnectArgs, ConnectOptions, ProtocolVersion, QoS, Will};
 
 use crate::failure::Failure;
 
@@ -160,7 +160,7 @@ pub fn qos_level(value: &str) -> Result<QoS, String> {
 pub async fn stop_signal() {
     #[cfg(unix)]
     {
-        use tokio::signal::unix::{SignalKind, signal};
+        use tokio::signal::unix::{signal, SignalKind};
 
         if let Ok(mut terminate) = signal(SignalKind::terminate()) {
             tokio::select! {
@@ -175,7 +175,7 @@ pub async fn stop_signal() {
 
 /// Initialize tracing/logging based on verbosity.
 pub fn init_logging(verbose: bool) {
-    use tracing_subscriber::{EnvFilter, fmt};
+    use tracing_subscriber::{fmt, EnvFilter};
 
     let filter = if verbose {
         EnvFilter::new("debug")

@@ -2,18 +2,18 @@
 //! configuration and limits, and in-process connections.
 
 use std::{
-    future::{Future, poll_fn},
+    future::{poll_fn, Future},
     net::SocketAddr,
     pin::Pin,
     sync::{
-        Arc,
         atomic::{AtomicUsize, Ordering},
+        Arc,
     },
     task::Poll,
 };
 
-use crate::CONNECTIONS;
 use crate::error::{ConfigError, Error, Result, ServerError};
+use crate::CONNECTIONS;
 use futures_util::FutureExt;
 
 #[cfg(unix)]
@@ -21,7 +21,7 @@ use tokio::net::UnixStream;
 use tokio::{
     io::{AsyncRead, AsyncWrite, DuplexStream},
     net::TcpStream,
-    sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc},
+    sync::{broadcast, mpsc, OwnedSemaphorePermit, Semaphore},
     time::{self, Duration, Instant},
 };
 use tracing::{debug, error, info, warn};
@@ -35,7 +35,6 @@ use mercurio_core::{
     topic::validate_publish_topic,
 };
 use mercurio_packets::{
-    ControlPacket,
     auth::{AuthPacket, AuthProperties},
     connack::{ConnAckFlags, ConnAckPacket, ConnAckProperties},
     connect::ConnectPacket,
@@ -46,8 +45,9 @@ use mercurio_packets::{
     publish::PublishPacket,
     pubrec::PubRecPacket,
     pubrel::PubRelPacket,
+    ControlPacket,
 };
-use mercurio_storage::{MqttStore, SessionKey, SessionOwner, Write, memory::MemoryStore};
+use mercurio_storage::{memory::MemoryStore, MqttStore, SessionKey, SessionOwner, Write};
 
 use crate::{
     acl::Access,
@@ -57,18 +57,18 @@ use crate::{
     connection::Connection,
     http,
     plugin::{
-        AuthResult, Chain, ClientInfo, ConnectionInfo, Credentials, Decision, Event, Plugin,
-        guarded,
+        guarded, AuthResult, Chain, ClientInfo, ConnectionInfo, Credentials, Decision, Event,
+        Plugin,
     },
     proxy,
     session::{
-        Handled, Outgoing, Session, WillMessage, cap_expiry_interval, cap_session_expiry,
-        effective_keepalive,
+        cap_expiry_interval, cap_session_expiry, effective_keepalive, Handled, Outgoing, Session,
+        WillMessage,
     },
-    session_manager::{Close, ConnectionLease, SessionManager, StartError, session_expiry},
+    session_manager::{session_expiry, Close, ConnectionLease, SessionManager, StartError},
     shutdown::{Shutdown, Tasks},
     sys::{self, ConnectedGuard, DropCause, Stats},
-    tls::{Tls, certificate_name},
+    tls::{certificate_name, Tls},
     websocket,
 };
 
@@ -76,18 +76,18 @@ mod address;
 mod config;
 mod pacing;
 
-pub use address::AddressRange;
 pub(crate) use address::address_key;
+pub use address::AddressRange;
 use address::{AddressSlot, AddressSlots};
 use pacing::{Bucket, Pacing};
 
 #[cfg(unix)]
 pub use config::PeerFilter;
 pub use config::{
-    AuthConfig, ConnectPolicy, DEFAULT_MAX_CONNECT_PACKET_SIZE, DEFAULT_MAX_INFLIGHT,
-    DEFAULT_MAX_PACKET_SIZE, DEFAULT_MAX_SUBSCRIPTIONS, DEFAULT_MAX_TOPIC_FILTER_LENGTH, Limits,
-    ListenerConfig, LocalConnector, LocalListener, LoginFailures, Overflow, QueueLimits, Rate,
-    Redirect, ServerConfig, ShareRedelivery, ShareStrategy, Socket, Transport,
+    AuthConfig, ConnectPolicy, Limits, ListenerConfig, LocalConnector, LocalListener,
+    LoginFailures, Overflow, QueueLimits, Rate, Redirect, ServerConfig, ShareRedelivery,
+    ShareStrategy, Socket, Transport, DEFAULT_MAX_CONNECT_PACKET_SIZE, DEFAULT_MAX_INFLIGHT,
+    DEFAULT_MAX_PACKET_SIZE, DEFAULT_MAX_SUBSCRIPTIONS, DEFAULT_MAX_TOPIC_FILTER_LENGTH,
 };
 
 /// A connection waiting to be served, with the index of its endpoint.

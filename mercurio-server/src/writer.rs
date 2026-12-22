@@ -4,15 +4,15 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::{
-        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex, OnceLock,
     },
     time::Duration,
 };
 
 use mercurio_storage::{BatchStore, SessionKey, StorageError, Write};
 use tokio::{
-    sync::{Semaphore, mpsc, oneshot, watch},
+    sync::{mpsc, oneshot, watch, Semaphore},
     time::Instant,
 };
 use tracing::{error, info, warn};
@@ -697,11 +697,9 @@ mod tests {
         let permanent = || StorageError::OperationFailed("constraint".into());
         let mut retry = Retry::default();
         let delays: Vec<_> = (0..20).map(|_| retry.after(&transient())).collect();
-        assert!(
-            delays
-                .iter()
-                .all(|delay| delay.is_some_and(|d| d <= MAX_DELAY))
-        );
+        assert!(delays
+            .iter()
+            .all(|delay| delay.is_some_and(|d| d <= MAX_DELAY)));
         assert_eq!(delays[19], Some(MAX_DELAY));
 
         // Permanent failures still give the batch up after a few attempts,

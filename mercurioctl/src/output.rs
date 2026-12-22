@@ -3,7 +3,7 @@
 
 use serde_json::{Map, Value};
 
-use crate::commands::{BROKER_TOPIC, Request};
+use crate::commands::{Request, BROKER_TOPIC};
 
 /// A table column: its heading, and the fields it shows, the first present.
 type Column = (&'static str, &'static [&'static str]);
@@ -110,12 +110,10 @@ pub fn reload_failed(data: &Value) -> bool {
 
 fn listing(data: &Value, key: &str, columns: &[Column], offset: u64) -> String {
     let items = data[key].as_array().map_or(&[][..], Vec::as_slice);
-    let mut rows: Vec<Vec<String>> = vec![
-        columns
-            .iter()
-            .map(|(heading, _)| heading.to_string())
-            .collect(),
-    ];
+    let mut rows: Vec<Vec<String>> = vec![columns
+        .iter()
+        .map(|(heading, _)| heading.to_string())
+        .collect()];
     for item in items {
         rows.push(
             columns
@@ -293,10 +291,10 @@ fn utc(secs: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::{Value, json};
+    use serde_json::{json, Value};
 
     use super::{reload_failed, render, utc};
-    use crate::commands::{BROKER_TOPIC, DYNSEC_TOPIC, Request};
+    use crate::commands::{Request, BROKER_TOPIC, DYNSEC_TOPIC};
 
     fn shown(command: Value, data: Value) -> String {
         let request = Request {

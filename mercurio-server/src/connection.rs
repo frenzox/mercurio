@@ -8,8 +8,8 @@ use tokio::{
 };
 
 use mercurio_core::{
-    Result, error::Error, protocol::ProtocolVersion, reason::ReasonCode,
-    topic::parse_shared_subscription,
+    error::Error, protocol::ProtocolVersion, reason::ReasonCode, topic::parse_shared_subscription,
+    Result,
 };
 use mercurio_packets::ControlPacket;
 use tracing::warn;

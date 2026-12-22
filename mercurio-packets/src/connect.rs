@@ -18,7 +18,7 @@ use mercurio_core::{
     reason::ReasonCode,
 };
 
-use crate::{Packet, PacketType, push_user_property, set_once};
+use crate::{push_user_property, set_once, Packet, PacketType};
 
 /// The Connect Flags byte (section 3.1.2.3). It says which optional fields
 /// of the payload follow, so [`ConnectPacket`] derives it from the payload

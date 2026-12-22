@@ -5,23 +5,24 @@ use std::{
     io,
     pin::Pin,
     sync::{
-        Arc,
         atomic::{AtomicUsize, Ordering},
+        Arc,
     },
-    task::{Context, Poll, ready},
+    task::{ready, Context, Poll},
 };
 
 use bytes::Bytes;
 use futures_util::{Sink, Stream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_tungstenite::{
-    WebSocketStream,
     tungstenite::{
-        self, Message,
+        self,
         handshake::server::{ErrorResponse, Request, Response},
         http::{HeaderValue, StatusCode},
         protocol::WebSocketConfig,
+        Message,
     },
+    WebSocketStream,
 };
 
 const SUBPROTOCOL_HEADER: &str = "Sec-WebSocket-Protocol";

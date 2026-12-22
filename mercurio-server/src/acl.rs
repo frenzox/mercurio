@@ -403,7 +403,11 @@ mod tests {
         // Normal identities still match, and explicit `$` patterns still work.
         assert!(acl.allows(&client("dev1", None), "dev1/status", Access::Write));
         let explicit = AclFile::parse("pattern read $SYS/broker/%c").unwrap();
-        assert!(explicit.allows(&client("version", None), "$SYS/broker/version", Access::Read));
+        assert!(explicit.allows(
+            &client("version", None),
+            "$SYS/broker/version",
+            Access::Read
+        ));
     }
 
     #[test]

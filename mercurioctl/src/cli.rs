@@ -1,6 +1,6 @@
 //! The command line.
 
-use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum, builder::BoolishValueParser};
+use clap::{builder::BoolishValueParser, Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 use mercurio_client::cli::ConnectArgs;
 
@@ -355,7 +355,7 @@ fn parse_reason_code(value: &str) -> Result<u8, String> {
 mod tests {
     use clap::{CommandFactory, Parser};
 
-    use super::{Cli, Command, command, completions, parse_reason_code};
+    use super::{command, completions, parse_reason_code, Cli, Command};
 
     #[test]
     fn connection_options_name_their_variables() {

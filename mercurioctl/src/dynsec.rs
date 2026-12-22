@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 
 use clap::{Args, Subcommand};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 use crate::client::Failure;
 use crate::commands::named;
@@ -733,7 +733,7 @@ pub fn command(
 #[cfg(test)]
 mod tests {
     use clap::Parser;
-    use serde_json::{Value, json};
+    use serde_json::{json, Value};
 
     use super::Dynsec;
     use crate::cli::{Cli, Command};

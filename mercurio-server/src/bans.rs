@@ -15,8 +15,8 @@ use tokio::{sync::Mutex, time::Instant};
 use tracing::{info, warn};
 
 use crate::{
-    admin::{AdminError, Ban, BanKey, BanKind, NewBan, storage_failed},
-    server::{AddressRange, address_key},
+    admin::{storage_failed, AdminError, Ban, BanKey, BanKind, NewBan},
+    server::{address_key, AddressRange},
 };
 
 pub(crate) fn unix_secs() -> u64 {
@@ -559,13 +559,11 @@ mod tests {
         let listed = bans.list();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].value, "192.0.2.7");
-        assert!(
-            listed[0]
-                .reason
-                .as_deref()
-                .unwrap()
-                .starts_with("automatic")
-        );
+        assert!(listed[0]
+            .reason
+            .as_deref()
+            .unwrap()
+            .starts_with("automatic"));
         let expires_in = listed[0].expires_at.unwrap() - unix_secs();
         assert!((299..=300).contains(&expires_in), "{expires_in}");
         assert_eq!(logins.tracked(), 0);

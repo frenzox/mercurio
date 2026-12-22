@@ -695,10 +695,7 @@ mod tests {
             request_target(&uri("http://example.com:8080/")),
             Some((HttpScheme::Http, "example.com".into(), 8080))
         );
-        assert_eq!(
-            request_target(&uri("https://user:pass@example.com/")),
-            None
-        );
+        assert_eq!(request_target(&uri("https://user:pass@example.com/")), None);
         assert!(!is_global_ip("127.0.0.1".parse().unwrap()));
         assert!(!is_global_ip("169.254.169.254".parse().unwrap()));
         assert!(!is_global_ip("10.0.0.1".parse().unwrap()));

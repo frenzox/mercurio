@@ -359,7 +359,9 @@ fn addresses(config: &BridgeConfig) -> Result<Vec<(String, u16)>, String> {
         .map(|address| {
             let (host, port) = address
                 .rsplit_once(':')
-                .and_then(|(host, port)| Some((host, port.parse::<u16>().ok().filter(|p| *p != 0)?)))
+                .and_then(|(host, port)| {
+                    Some((host, port.parse::<u16>().ok().filter(|p| *p != 0)?))
+                })
                 .ok_or(format!(
                     "Bridge {}: `{address}` is not host:port",
                     config.name

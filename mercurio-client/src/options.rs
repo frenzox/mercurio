@@ -810,11 +810,7 @@ impl ConnectOptions {
         self.redirect_allowed_hosts = Some(
             hosts
                 .into_iter()
-                .map(|h| {
-                    h.into()
-                        .trim_matches(['[', ']'])
-                        .to_ascii_lowercase()
-                })
+                .map(|h| h.into().trim_matches(['[', ']']).to_ascii_lowercase())
                 .collect(),
         );
         self

@@ -2,8 +2,8 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     net::SocketAddr,
     sync::{
-        Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
     },
 };
 
@@ -32,12 +32,12 @@ use mercurio_core::{
 
 use crate::error::Result;
 use mercurio_packets::{
-    ControlPacket,
     auth::{AuthPacket, AuthProperties},
     connack::{ConnAckPacket, ConnAckProperties},
     connect::ConnectPacket,
     pingresp::PingRespPacket,
     publish::PublishProperties,
+    ControlPacket,
 };
 
 use crate::{

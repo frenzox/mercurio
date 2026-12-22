@@ -8,23 +8,23 @@ use std::{
 };
 
 use mercurio_core::{
-    message::{Message, MessageProperties, unix_millis},
+    message::{unix_millis, Message, MessageProperties},
     properties::{MessageExpiryInterval, SubscriptionIdentifier, TopicAlias},
     qos::QoS,
     reason::ReasonCode,
 };
 use mercurio_packets::{
-    ControlPacket, Packet,
     puback::PubAckPacket,
     pubcomp::PubCompPacket,
     publish::{PublishPacket, PublishProperties},
     pubrec::PubRecPacket,
     pubrel::PubRelPacket,
+    ControlPacket, Packet,
 };
 use mercurio_storage::{InflightMessage, Write};
 use tracing::warn;
 
-use super::{Handled, Session, State, message_properties};
+use super::{message_properties, Handled, Session, State};
 use crate::{error::Result, sys::DropCause};
 
 /// The PUBLISH properties forwarding a message's application properties,

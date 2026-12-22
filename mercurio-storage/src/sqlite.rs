@@ -722,7 +722,10 @@ fn retained_page(
     }
     let (start, end) = match TopicRange::of(filter) {
         TopicRange::Exact(topic) => {
-            if after.as_deref().is_some_and(|after| after >= topic.as_str()) {
+            if after
+                .as_deref()
+                .is_some_and(|after| after >= topic.as_str())
+            {
                 return Ok(Vec::new());
             }
             (topic, None)
@@ -848,9 +851,8 @@ fn apply_write(conn: &Connection, key: &SessionKey, write: &Write) -> rusqlite::
             )?;
         }
         Write::StoreWill(will) => {
-            let properties = encode_properties(&will.properties).map_err(|e| {
-                rusqlite::Error::ToSqlConversionFailure(Box::new(e))
-            })?;
+            let properties = encode_properties(&will.properties)
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
             conn.execute(
                 "INSERT OR REPLACE INTO will_messages
                  (mount_point, client_id, topic, payload, qos, retain, delay_secs, properties)
@@ -874,9 +876,8 @@ fn apply_write(conn: &Connection, key: &SessionKey, write: &Write) -> rusqlite::
             )?;
         }
         Write::StoreInflight(message) => {
-            let properties = encode_properties(&message.properties).map_err(|e| {
-                rusqlite::Error::ToSqlConversionFailure(Box::new(e))
-            })?;
+            let properties = encode_properties(&message.properties)
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
             conn.execute(
                 "INSERT OR REPLACE INTO inflight_messages
                  (mount_point, client_id, packet_id, topic, payload, qos, dup, sequence, released,
@@ -930,9 +931,8 @@ fn apply_write(conn: &Connection, key: &SessionKey, write: &Write) -> rusqlite::
             )?;
         }
         Write::Enqueue(sequence, message) => {
-            let properties = encode_properties(&message.properties).map_err(|e| {
-                rusqlite::Error::ToSqlConversionFailure(Box::new(e))
-            })?;
+            let properties = encode_properties(&message.properties)
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
             conn.execute(
                 "INSERT OR REPLACE INTO queued_messages
                  (mount_point, client_id, sequence, topic, payload, qos, retain, properties,
@@ -1714,7 +1714,10 @@ mod tests {
              WHERE (mount_point, client_id) > (?1, ?2)
              ORDER BY mount_point, client_id LIMIT ?3",
         );
-        assert!(paged_sessions.contains("SEARCH sessions"), "{paged_sessions}");
+        assert!(
+            paged_sessions.contains("SEARCH sessions"),
+            "{paged_sessions}"
+        );
         let removal = plan(&conn, "DELETE FROM retained_messages WHERE expires_at <= 5");
         assert!(
             removal.contains("retained_messages_expires_at"),

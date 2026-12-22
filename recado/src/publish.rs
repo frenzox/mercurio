@@ -8,7 +8,7 @@ use mercurio_client::Bytes;
 use mercurio_client::{MessageProperties, MqttClient, QoS};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
-use crate::common::{ConnectionArgs, WillArgs, qos_level, stop_signal};
+use crate::common::{qos_level, stop_signal, ConnectionArgs, WillArgs};
 use crate::failure::Failure;
 
 #[derive(Args, Debug)]

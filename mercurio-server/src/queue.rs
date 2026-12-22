@@ -1,8 +1,8 @@
 use std::{
     collections::VecDeque,
     sync::{
-        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
     },
 };
 
@@ -10,7 +10,7 @@ use tokio::sync::Notify;
 use tracing::warn;
 
 use mercurio_core::{
-    message::{Message, unix_millis},
+    message::{unix_millis, Message},
     qos::QoS,
 };
 use mercurio_storage::Write;
@@ -771,11 +771,9 @@ mod tests {
         queue.push(message(QoS::AtMostOnce));
 
         assert_eq!(queue.pop(true).await.0.qos, QoS::AtMostOnce);
-        assert!(
-            timeout(Duration::from_millis(20), queue.pop(true))
-                .await
-                .is_err()
-        );
+        assert!(timeout(Duration::from_millis(20), queue.pop(true))
+            .await
+            .is_err());
         assert_eq!(queue.pop(false).await.0.qos, QoS::AtLeastOnce);
     }
 

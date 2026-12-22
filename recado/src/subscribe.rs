@@ -4,15 +4,15 @@ use std::cell::Cell;
 use std::io::{self, Write};
 use std::time::Duration;
 
-use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use clap::{Args, ValueEnum};
 use mercurio_client::{
     Event, MessageProperties, MqttClient, QoS, ReasonCode, RetainHandling, SubscriptionOptions,
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use tokio::time::Instant;
 
-use crate::common::{ConnectionArgs, WillArgs, qos_level, stop_signal};
+use crate::common::{qos_level, stop_signal, ConnectionArgs, WillArgs};
 use crate::failure::Failure;
 
 #[derive(Args, Debug)]

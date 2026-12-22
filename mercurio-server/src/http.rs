@@ -409,10 +409,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn test_symlinks_leaving_http_dir_are_not_served() {
-        let base = std::env::temp_dir().join(format!(
-            "mercurio-http-symlink-test-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("mercurio-http-symlink-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let root = base.join("public");
         std::fs::create_dir_all(&root).unwrap();
@@ -427,7 +425,10 @@ mod tests {
         assert!(ok.ends_with("\r\n\r\nhello"), "{ok}");
 
         let escaped = answer(&site, "GET /escape.txt HTTP/1.1\r\n\r\n").await;
-        assert!(escaped.starts_with("HTTP/1.1 404 Not Found\r\n"), "{escaped}");
+        assert!(
+            escaped.starts_with("HTTP/1.1 404 Not Found\r\n"),
+            "{escaped}"
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }
