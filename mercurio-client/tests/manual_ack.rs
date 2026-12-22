@@ -156,7 +156,8 @@ async fn unacknowledged_messages_count_against_receive_maximum() {
         matches!(
             event,
             Some(Event::Disconnected {
-                reason: DisconnectReason::ProtocolError(_)
+                reason: DisconnectReason::ProtocolError(_),
+                ..
             })
         ),
         "{event:?}"

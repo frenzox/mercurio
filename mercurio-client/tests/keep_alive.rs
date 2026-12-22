@@ -42,7 +42,8 @@ async fn unanswered_pings_end_the_connection() {
     assert!(matches!(
         event,
         Some(Event::Disconnected {
-            reason: DisconnectReason::KeepAliveTimeout
+            reason: DisconnectReason::KeepAliveTimeout,
+            ..
         })
     ));
 }
@@ -170,7 +171,8 @@ async fn a_stalled_write_ends_the_connection_and_reconnects() {
         matches!(
             event,
             Some(Event::Disconnected {
-                reason: DisconnectReason::ConnectionLost
+                reason: DisconnectReason::ConnectionLost,
+                ..
             })
         ),
         "{event:?}"

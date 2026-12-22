@@ -137,7 +137,7 @@ async fn misbehaving_broker(
             .await
             .unwrap()
         {
-            Some(Event::Disconnected { reason }) => break reason,
+            Some(Event::Disconnected { reason, .. }) => break reason,
             Some(_) => continue,
             None => panic!("client stayed connected"),
         }

@@ -103,7 +103,8 @@ async fn resumed_session_gets_unacknowledged_packets_again() {
     assert!(matches!(
         events[0],
         Event::Disconnected {
-            reason: DisconnectReason::ConnectionClosed
+            reason: DisconnectReason::ConnectionClosed,
+            ..
         }
     ));
     assert!(matches!(

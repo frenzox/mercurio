@@ -713,7 +713,7 @@ impl Bridge {
                                 });
                             }
                         }
-                        Event::Disconnected { reason } => {
+                        Event::Disconnected { reason, .. } => {
                             warn!("Bridge {} disconnected: {:?}", self.name, reason);
                         }
                         _ => {}

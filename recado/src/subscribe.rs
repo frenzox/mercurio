@@ -194,7 +194,7 @@ pub async fn run(mut args: SubArgs) -> Result<(), Failure> {
                             return Ok(());
                         }
                     }
-                    Some(Event::Disconnected { reason }) => {
+                    Some(Event::Disconnected { reason, .. }) => {
                         // With reconnection on, the client says when it
                         // gives up with Event::Stopped
                         if reconnect.is_none() {

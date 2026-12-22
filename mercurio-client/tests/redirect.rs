@@ -168,7 +168,8 @@ async fn a_disconnect_naming_another_server_moves_the_client_there() {
             reason: DisconnectReason::ServerInitiated {
                 reason: ReasonCode::UseAnotherServer,
                 ..
-            }
+            },
+            ..
         })
     ));
     assert!(matches!(

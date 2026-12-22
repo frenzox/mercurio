@@ -2190,8 +2190,9 @@ mod tests {
                 Err(_) => return false,
                 Ok(Some(Event::Disconnected {
                     reason: DisconnectReason::ServerInitiated { reason, .. },
+                    ..
                 })) => return reason == ReasonCode::AdministrativeAction,
-                Ok(Some(Event::Disconnected { reason })) => panic!("{reason:?}"),
+                Ok(Some(Event::Disconnected { reason, .. })) => panic!("{reason:?}"),
                 Ok(Some(_)) => continue,
                 Ok(None) => panic!("ended without a disconnect event"),
             }

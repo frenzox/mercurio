@@ -30,6 +30,7 @@ async fn server_disconnect_ends_the_connection_with_its_reason() {
                 reason_string,
                 ..
             },
+        ..
     }) = event
     else {
         panic!("Expected a DISCONNECT from the broker, got {:?}", event);
