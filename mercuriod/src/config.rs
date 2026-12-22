@@ -57,7 +57,7 @@ pub struct Config {
 }
 
 /// A connection to another broker, as an MQTT 5 client.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct BridgeConfig {
     /// Names the bridge in logs and in its default client id
@@ -118,6 +118,29 @@ pub struct BridgeConfig {
     pub tls: BridgeTlsConfig,
 
     pub topics: Vec<BridgeTopic>,
+}
+
+impl std::fmt::Debug for BridgeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BridgeConfig")
+            .field("name", &self.name)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("addresses", &self.addresses)
+            .field("protocol_version", &self.protocol_version)
+            .field("notifications", &self.notifications)
+            .field("notification_topic", &self.notification_topic)
+            .field("notifications_local_only", &self.notifications_local_only)
+            .field("client_id", &self.client_id)
+            .field("keepalive", &self.keepalive)
+            .field("clean_start", &self.clean_start)
+            .field("session_expiry", &self.session_expiry)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| REDACTED))
+            .field("tls", &self.tls)
+            .field("topics", &self.topics)
+            .finish()
+    }
 }
 
 impl BridgeConfig {
@@ -312,7 +335,7 @@ pub struct ListenerConfig {
 /// A WebAssembly plugin, run after the built-in authentication and access
 /// control, in the order the tables appear. A reload on SIGHUP rereads its
 /// file; its other settings only change on restart.
-#[derive(Debug, Deserialize, Serialize, Clone)]
+#[derive(Deserialize, Serialize, Clone)]
 #[serde(deny_unknown_fields)]
 // Without WebAssembly support only the table's presence is checked
 #[cfg_attr(not(feature = "wasm"), allow(dead_code))]
@@ -358,6 +381,22 @@ impl ListenerConfig {
                 "[[listeners]] `mode` = \"{mode}\" is not permission bits in octal, such as \"0660\""
             )),
         }
+    }
+}
+
+impl std::fmt::Debug for PluginConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let keys: Vec<&str> = self.config.keys().map(String::as_str).collect();
+        f.debug_struct("PluginConfig")
+            .field("path", &self.path)
+            .field("name", &self.name)
+            .field("config_keys", &keys)
+            .field("allow_http", &self.allow_http)
+            .field("allow_sockets", &self.allow_sockets)
+            .field("instances", &self.instances)
+            .field("timeout_ms", &self.timeout_ms)
+            .field("memory_mb", &self.memory_mb)
+            .finish()
     }
 }
 
@@ -493,7 +532,7 @@ impl From<Protocol> for Transport {
 
 /// Where the broker keeps sessions, retained messages, wills and in-flight
 /// messages.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(tag = "backend", rename_all = "lowercase", deny_unknown_fields)]
 pub enum StorageConfig {
     /// Lost on restart. A struct variant, as serde lets a unit variant of an
@@ -529,6 +568,29 @@ fn default_pool_size() -> usize {
 
 fn default_pool_timeout() -> u64 {
     ConnectOptions::default().pool_timeout.as_secs()
+}
+
+impl std::fmt::Debug for StorageConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StorageConfig::Memory {} => f.debug_struct("Memory").finish(),
+            StorageConfig::Sqlite { path } => f.debug_struct("Sqlite").field("path", path).finish(),
+            StorageConfig::Postgres {
+                url,
+                ca_path,
+                standby,
+                pool_size,
+                pool_timeout,
+            } => f
+                .debug_struct("Postgres")
+                .field("url", &redacted_url(url))
+                .field("ca_path", ca_path)
+                .field("standby", standby)
+                .field("pool_size", pool_size)
+                .field("pool_timeout", pool_timeout)
+                .finish(),
+        }
+    }
 }
 
 impl Default for StorageConfig {
@@ -1564,7 +1626,7 @@ pub struct AuthConfig {
     pub jwt: Option<JwtAuthConfig>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct HttpAuthConfig {
     /// Checks user names and passwords, in place of `password_file`
@@ -1598,9 +1660,27 @@ pub struct HttpAuthConfig {
     pub key_path: Option<String>,
 }
 
+impl std::fmt::Debug for HttpAuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpAuthConfig")
+            .field("user_url", &self.user_url.as_deref().map(redacted_http_url))
+            .field("acl_url", &self.acl_url.as_deref().map(redacted_http_url))
+            .field(
+                "superuser_url",
+                &self.superuser_url.as_deref().map(redacted_http_url),
+            )
+            .field("timeout_seconds", &self.timeout_seconds)
+            .field("cache_seconds", &self.cache_seconds)
+            .field("ca_path", &self.ca_path)
+            .field("cert_path", &self.cert_path)
+            .field("key_path", &self.key_path)
+            .finish()
+    }
+}
+
 /// Exactly one of `secret_file`, `public_key_file` and `jwks_url` gives the
 /// keys that tokens are signed with.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct JwtAuthConfig {
     /// Shared secret of the HMAC algorithms
@@ -1634,6 +1714,23 @@ pub struct JwtAuthConfig {
     /// Minimum time between two fetches of `jwks_url`
     #[serde(default = "default_jwks_refresh")]
     pub jwks_refresh_seconds: u64,
+}
+
+impl std::fmt::Debug for JwtAuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JwtAuthConfig")
+            .field("secret_file", &self.secret_file)
+            .field("public_key_file", &self.public_key_file)
+            .field("jwks_url", &self.jwks_url.as_deref().map(redacted_http_url))
+            .field("algorithms", &self.algorithms)
+            .field("issuer", &self.issuer)
+            .field("audience", &self.audience)
+            .field("username_claim", &self.username_claim)
+            .field("leeway_seconds", &self.leeway_seconds)
+            .field("disconnect_on_expiry", &self.disconnect_on_expiry)
+            .field("jwks_refresh_seconds", &self.jwks_refresh_seconds)
+            .finish()
+    }
 }
 
 fn default_jwt_username_claim() -> String {

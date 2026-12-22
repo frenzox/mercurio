@@ -490,7 +490,15 @@ impl FailedLogins {
         if !failures.contains_key(&key) && failures.len() >= MAX_TRACKED {
             failures.retain(|_, times| times.back().is_some_and(recent));
             if failures.len() >= MAX_TRACKED {
-                return false;
+                // Evict the least-recently-seen address so a flood of distinct
+                // addresses cannot suppress tracking and auto-banning new ones.
+                if let Some(oldest) = failures
+                    .iter()
+                    .min_by_key(|(_, times)| times.back().copied())
+                    .map(|(addr, _)| *addr)
+                {
+                    failures.remove(&oldest);
+                }
             }
         }
         let times = failures.entry(key).or_default();

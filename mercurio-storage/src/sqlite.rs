@@ -117,7 +117,7 @@ impl SqliteStore {
 fn lock(path: &Path) -> Result<File> {
     let mut lock_path = path.as_os_str().to_owned();
     lock_path.push(".lock");
-    let file = private_options().open(&lock_path)?;
+    let file = open_private(Path::new(&lock_path))?;
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(TryLockError::WouldBlock) => Err(StorageError::OperationFailed(format!(
@@ -129,21 +129,37 @@ fn lock(path: &Path) -> Result<File> {
     }
 }
 
-/// Creates or opens files readable and writable by their owner only.
-fn private_options() -> OpenOptions {
+/// Creates or opens a regular file without following symlinks, tightening its
+/// permissions to `0600` via `fchmod` on the open file descriptor.
+fn open_private(path: &Path) -> Result<File> {
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(StorageError::OperationFailed(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
 }
 
-/// Creates the database file, if missing, readable by its owner only.
-/// SQLite gives the `-wal` and `-shm` files the database's permissions.
+/// Creates or opens the database file, refusing symlinks/non-regular files and
+/// tightening permissions to `0600`. SQLite gives `-wal` and `-shm` the
+/// database's permissions.
 fn create_private(path: &Path) -> Result<()> {
-    if !path.exists() {
-        private_options().open(path)?;
-    }
+    let _ = open_private(path)?;
     Ok(())
 }
 

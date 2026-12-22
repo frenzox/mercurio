@@ -24,6 +24,9 @@ pub(crate) fn address_key(ip: IpAddr) -> IpAddr {
 impl AddressSlots {
     /// A slot for `ip`, unless its address or block holds `max` already.
     pub(super) fn acquire(self: &Arc<Self>, ip: IpAddr, max: usize) -> Option<AddressSlot> {
+        if max == 0 {
+            return None;
+        }
         let ip = address_key(ip);
         let mut counts = self.0.lock().unwrap();
         let count = counts.entry(ip).or_default();

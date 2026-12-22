@@ -22,6 +22,7 @@ use mercurio_scram::{
     AwaitingProof, ClientFirst, RequestedBinding, ServerError, DEFAULT_ITERATIONS, MECHANISM,
     MECHANISM_PLUS,
 };
+use sha2::{Digest, Sha256};
 use tracing::warn;
 
 use crate::plugin::{
@@ -35,8 +36,8 @@ use crate::plugin::{
 /// where the first byte is NUL (authorization identity is empty).
 #[derive(Clone)]
 pub struct PlainAuth {
-    /// Map of username -> password for credential validation.
-    credentials: Arc<HashMap<String, String>>,
+    /// Map of username -> keyed SHA-256 password digest for constant-time validation.
+    credentials: Arc<HashMap<String, [u8; 32]>>,
 }
 
 impl std::fmt::Debug for PlainAuth {
@@ -51,7 +52,7 @@ impl PlainAuth {
     /// Create a new PLAIN authenticator with the given credentials.
     pub fn new(credentials: HashMap<String, String>) -> Self {
         PlainAuth {
-            credentials: Arc::new(credentials),
+            credentials: Arc::new(hash_credentials(credentials)),
         }
     }
 }
@@ -99,7 +100,7 @@ impl Plugin for PlainAuth {
 }
 
 struct PlainExchange {
-    credentials: Arc<HashMap<String, String>>,
+    credentials: Arc<HashMap<String, [u8; 32]>>,
     done: bool,
 }
 
@@ -135,35 +136,54 @@ impl PlainExchange {
     }
 }
 
+/// Computes a fixed-size keyed SHA-256 digest of `password` using the
+/// process-wide random secret, so comparisons run in constant time independent
+/// of stored password length.
+fn password_digest(password: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(process_secret());
+    hasher.update(password);
+    hasher.finalize().into()
+}
+
+fn hash_credentials(credentials: HashMap<String, String>) -> HashMap<String, [u8; 32]> {
+    credentials
+        .into_iter()
+        .map(|(user, pass)| (user, password_digest(pass.as_bytes())))
+        .collect()
+}
+
 /// Whether `password` is `username`'s in `credentials`; None for an unknown
 /// user, found as slowly as a wrong password so timing doesn't tell which
-/// users exist.
+/// users exist or how long stored passwords are.
 fn check_password(
-    credentials: &HashMap<String, String>,
+    credentials: &HashMap<String, [u8; 32]>,
     username: &str,
     password: &[u8],
 ) -> Option<bool> {
+    let given = password_digest(password);
     match credentials.get(username) {
-        Some(stored) => Some(same_password(stored.as_bytes(), password)),
+        Some(stored) => Some(same_digest(stored, &given)),
         None => {
-            same_password(UNKNOWN_USER_PASSWORD, password);
+            let dummy = [0u8; 32];
+            let _ = same_digest(&dummy, &given);
             None
         }
     }
 }
 
-/// Compared with for unknown users, so they take as long as known ones.
-const UNKNOWN_USER_PASSWORD: &[u8] = b"no password matches this one, as the user is unknown";
-
-/// Compares in time that depends on the longer length only, never on where
-/// the two differ, so timing tells nothing about the stored password.
-fn same_password(stored: &[u8], given: &[u8]) -> bool {
-    let mut difference = stored.len() ^ given.len();
-    for i in 0..stored.len().max(given.len()) {
-        let (a, b) = (stored.get(i), given.get(i));
-        difference |= usize::from(a.unwrap_or(&0) ^ b.unwrap_or(&0));
+/// Constant-time comparison of two 32-byte digests.
+fn same_digest(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut difference = 0u8;
+    for i in 0..32 {
+        difference |= a[i] ^ b[i];
     }
     std::hint::black_box(difference) == 0
+}
+
+#[cfg(test)]
+fn same_password(stored: &[u8], given: &[u8]) -> bool {
+    same_digest(&password_digest(stored), &password_digest(given))
 }
 
 /// In-memory user name and password check, for tests and demos.
@@ -173,7 +193,7 @@ fn same_password(stored: &[u8], given: &[u8]) -> bool {
 /// another source of users.
 #[derive(Clone)]
 pub struct SimpleCredentialValidator {
-    credentials: HashMap<String, String>,
+    credentials: HashMap<String, [u8; 32]>,
 }
 
 impl std::fmt::Debug for SimpleCredentialValidator {
@@ -187,7 +207,9 @@ impl std::fmt::Debug for SimpleCredentialValidator {
 impl SimpleCredentialValidator {
     /// Create a new validator with the given credentials.
     pub fn new(credentials: HashMap<String, String>) -> Self {
-        Self { credentials }
+        Self {
+            credentials: hash_credentials(credentials),
+        }
     }
 }
 

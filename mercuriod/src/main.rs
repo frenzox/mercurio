@@ -667,18 +667,59 @@ async fn bind_listener(
         }
         #[cfg(all(unix, not(target_os = "linux")))]
         (None, Some(path)) => {
-            use std::os::unix::fs::FileTypeExt;
+            use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
             if listener.mode.is_some() || listener.group.is_some() {
                 return Err(format!(
                     "{path}: [[listeners]] `mode` and `group` need Linux"
                 ));
             }
-            // Left behind by a broker that did not stop cleanly
-            if std::fs::metadata(path).is_ok_and(|m| m.file_type().is_socket()) {
-                let _ = std::fs::remove_file(path);
+            let p = std::path::Path::new(path);
+            let parent = match p.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => parent,
+                _ => std::path::Path::new("."),
+            };
+            let canonical = std::fs::canonicalize(parent)
+                .map_err(|e| format!("Failed to listen on {path}: {}: {e}", parent.display()))?;
+            // SAFETY: geteuid has no preconditions and cannot fail.
+            let own_uid = unsafe { libc::geteuid() };
+            for (depth, dir) in canonical.ancestors().enumerate() {
+                let meta = std::fs::metadata(dir)
+                    .map_err(|e| format!("Failed to listen on {path}: {}: {e}", dir.display()))?;
+                let mode = meta.mode();
+                if meta.uid() != 0 && meta.uid() != own_uid {
+                    return Err(format!(
+                        "Failed to listen on {path}: {} belongs to another user",
+                        dir.display()
+                    ));
+                }
+                if depth == 0 && (mode & 0o022 != 0) {
+                    return Err(format!(
+                        "Failed to listen on {path}: {} is writable by other users",
+                        dir.display()
+                    ));
+                }
+                if depth > 0 && (mode & 0o1000 == 0) && (mode & 0o022 != 0) {
+                    return Err(format!(
+                        "Failed to listen on {path}: {} is writable by other users without the sticky bit",
+                        dir.display()
+                    ));
+                }
             }
-            let socket = tokio::net::UnixListener::bind(path)
+            if std::os::unix::net::UnixStream::connect(p).is_ok() {
+                return Err(format!(
+                    "Failed to listen on {path}: another process serves this socket"
+                ));
+            }
+            // Refuse to unlink symlinks; only remove stale socket files.
+            if std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_socket()) {
+                std::fs::remove_file(p).map_err(|e| format!("Failed to listen on {path}: {e}"))?;
+            }
+            let socket = tokio::net::UnixListener::bind(p)
                 .map_err(|e| format!("Failed to listen on {}: {}", path, e))?;
+            if let Err(e) = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600)) {
+                let _ = std::fs::remove_file(p);
+                return Err(format!("Failed to listen on {path}: {e}"));
+            }
             Ok((socket.into(), path.clone(), None))
         }
         _ => Err("Each [[listeners]] entry needs either `port` or `path`".to_string()),
