@@ -6,7 +6,7 @@ use mercurio_core::{error::EncodeError, protocol::ProtocolVersion};
 
 use crate::{Packet, PacketType};
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Copy, Clone, Default, PartialEq, Eq, Debug)]
 pub struct PingRespPacket {}
 
 impl Packet for PingRespPacket {

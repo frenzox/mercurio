@@ -14,7 +14,7 @@ pub const MAX_TOPIC_LENGTH: usize = 65535;
 pub const MAX_TOPIC_LEVELS: usize = 256;
 
 /// Error type for topic validation failures.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum TopicValidationError {
     /// Topic is empty (zero length).

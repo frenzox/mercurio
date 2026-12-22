@@ -5,7 +5,7 @@
 /// The discriminant is the two-bit value used on the wire, so `qos as u8`
 /// gives the encoded level, and [`TryFrom<u8>`] reads it back.
 #[repr(u8)]
-#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
 pub enum QoS {
     /// QoS 0: sent once, with no acknowledgement. The message may be lost.
     #[default]

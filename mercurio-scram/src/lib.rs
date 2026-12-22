@@ -57,6 +57,7 @@ pub const TLS_EXPORTER_LEN: usize = 32;
 
 /// What the client puts in the GS2 header.
 #[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ClientBinding {
     /// `n`: the client does not support channel binding
     Unsupported,
@@ -112,6 +113,7 @@ impl ClientBinding {
 
 /// What the client asked for, for the server to check against the method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RequestedBinding {
     /// `n`
     None,
@@ -251,7 +253,7 @@ impl fmt::Display for StoredCredentials {
 }
 
 /// Why stored credentials do not parse. It never repeats the text.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InvalidCredentials(&'static str);
 
 impl fmt::Display for InvalidCredentials {

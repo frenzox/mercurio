@@ -20,7 +20,7 @@ use crate::{
 /// This struct is designed to be cheap to clone:
 /// - `topic` uses `Arc<str>` for O(1) reference-counted cloning
 /// - `payload` uses `Bytes` which is also reference-counted
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Message {
     /// Packet identifier of the PUBLISH the message arrived in. `None` at
     /// QoS 0 and for messages the broker creates itself, such as will

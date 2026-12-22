@@ -9,7 +9,7 @@ use crate::reason::ReasonCode;
 /// Represents the different versions of the MQTT protocol that can be
 /// used in communication between clients and the broker.
 #[repr(u8)]
-#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
 #[non_exhaustive]
 pub enum ProtocolVersion {
     /// MQTT 3.1 - Protocol name "MQIsdp", level 3
