@@ -701,6 +701,7 @@ pub(crate) mod tests {
         use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let certs = |name: &str| {
             CertificateDer::pem_file_iter(format!("{FIXTURES}/{name}"))
                 .unwrap()
@@ -709,12 +710,17 @@ pub(crate) mod tests {
         };
         let mut roots = rustls::RootCertStore::empty();
         roots.add_parsable_certificates(certs("ca.pem"));
-        let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
-            .build()
-            .unwrap();
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots),
+            Arc::clone(&provider),
+        )
+        .build()
+        .unwrap();
         let key = PrivateKeyDer::from_pem_file(format!("{FIXTURES}/server-key.pem")).unwrap();
         let config = Arc::new(
-            rustls::ServerConfig::builder()
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
                 .with_client_cert_verifier(verifier)
                 .with_single_cert(certs("server.pem"), key)
                 .unwrap(),

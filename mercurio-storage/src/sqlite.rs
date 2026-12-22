@@ -19,7 +19,7 @@ use mercurio_core::{
     qos::QoS,
     topic::topic_matches_filter,
 };
-use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, Null, ToSqlOutput, ValueRef};
+use rusqlite::types::{Assign, FromSql, FromSqlError, FromSqlResult, ValueRef};
 use rusqlite::{params, Connection, OptionalExtension, ToSql};
 
 use crate::{
@@ -545,12 +545,12 @@ impl FromSql for Qos {
 struct Identifiers(Vec<u32>);
 
 impl ToSql for Identifiers {
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+    fn to_sql(&self, a: Assign<'_>) -> rusqlite::Result<()> {
         if self.0.is_empty() {
-            return Ok(ToSqlOutput::from(Null));
+            return a.assign_null();
         }
         let text: Vec<String> = self.0.iter().map(u32::to_string).collect();
-        Ok(ToSqlOutput::from(text.join(",")))
+        text.join(",").into_sql(a)
     }
 }
 
@@ -1675,7 +1675,7 @@ mod tests {
     /// How SQLite plans `sql`, one line per step.
     fn plan(conn: &Connection, sql: &str) -> String {
         let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
-        let unbound = std::iter::repeat_n(Null, stmt.parameter_count());
+        let unbound = std::iter::repeat_n(rusqlite::types::Null, stmt.parameter_count());
         let steps: Vec<String> = stmt
             .query_map(rusqlite::params_from_iter(unbound), |row| row.get(3))
             .unwrap()

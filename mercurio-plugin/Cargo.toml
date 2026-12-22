@@ -15,4 +15,4 @@ readme = "README.md"
 workspace = true
 
 [dependencies]
-wit-bindgen = "0.63"
+wit-bindgen = "0.64"
