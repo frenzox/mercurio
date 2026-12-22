@@ -457,10 +457,13 @@ impl Session {
         S: AsyncRead + AsyncWrite + Unpin,
     {
         let mut ack = ConnAckPacket::default();
-        ack.flags.session_present = resume;
 
         let client_id = {
             let mut session = self.shared.state.lock().await;
+
+            // MQTT 3.1 has no Session Present flag in CONNACK (byte 0 is reserved = 0).
+            ack.flags.session_present =
+                resume && session.client.protocol_version != ProtocolVersion::V3_1;
 
             // Topic aliases only live as long as the connection [MQTT-3.3.2-7]
             session.topic_aliases.clear();
