@@ -178,7 +178,7 @@ impl ListClientsArgs {
             .address
             .map(|a| a.parse::<AddressRange>())
             .transpose()
-            .map_err(AdminError::invalid_argument)?;
+            .map_err(|e| AdminError::invalid_argument(e.to_string()))?;
         Ok(ClientQuery {
             connected: self.connected,
             client_id_prefix: self.clientid_prefix,

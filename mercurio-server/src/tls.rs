@@ -116,14 +116,16 @@ impl TlsConfig {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let config = ServerConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(versions)
-            .map_err(TlsError::Versions)?;
+            .map_err(|e| TlsError::Versions(Box::new(e)))?;
 
         let config = if let Some(ref ca_path) = self.ca_path {
             // Enable client certificate authentication
             let ca_certs = load_certs(ca_path)?;
             let mut root_store = rustls::RootCertStore::empty();
             for cert in ca_certs {
-                root_store.add(cert).map_err(TlsError::CaCertificate)?;
+                root_store
+                    .add(cert)
+                    .map_err(|e| TlsError::CaCertificate(Box::new(e)))?;
             }
             let mut verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
                 Arc::new(root_store),
@@ -141,7 +143,9 @@ impl TlsConfig {
             if !self.require_certificate {
                 verifier = verifier.allow_unauthenticated();
             }
-            let verifier = verifier.build().map_err(TlsError::ClientVerifier)?;
+            let verifier = verifier
+                .build()
+                .map_err(|e| TlsError::ClientVerifier(Box::new(e)))?;
             config.with_client_cert_verifier(verifier)
         } else {
             // No client authentication
@@ -150,7 +154,7 @@ impl TlsConfig {
 
         let config = config
             .with_single_cert(certs, key)
-            .map_err(TlsError::Configure)?;
+            .map_err(|e| TlsError::Configure(Box::new(e)))?;
 
         Ok(Arc::new(config))
     }
@@ -239,7 +243,7 @@ fn load_certs(path: &str) -> Result<Vec<CertificateDer<'static>>, TlsError> {
         .and_then(|certs| certs.collect::<Result<Vec<_>, _>>())
         .map_err(|source| TlsError::ReadCertificates {
             path: path.to_string(),
-            source,
+            source: Box::new(source),
         })?;
 
     if certs.is_empty() {
@@ -257,7 +261,7 @@ fn load_crls(path: &str) -> Result<Vec<CertificateRevocationListDer<'static>>, T
         .and_then(|crls| crls.collect::<Result<Vec<_>, _>>())
         .map_err(|source| TlsError::ReadRevocationLists {
             path: path.to_string(),
-            source,
+            source: Box::new(source),
         })?;
 
     if crls.is_empty() {
@@ -324,7 +328,7 @@ fn escape(value: &str) -> String {
 fn load_private_key(path: &str) -> Result<PrivateKeyDer<'static>, TlsError> {
     PrivateKeyDer::from_pem_file(path).map_err(|source| TlsError::ReadKey {
         path: path.to_string(),
-        source,
+        source: Box::new(source),
     })
 }
 

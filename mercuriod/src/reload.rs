@@ -251,7 +251,7 @@ mod tests {
             std::env::temp_dir().join(format!("mercuriod-reload-acl-{}", std::process::id()));
         std::fs::write(&path, "topic read public/#").unwrap();
         let acl = Reloadable::load(path.to_str().unwrap(), |path| {
-            AclFile::parse(&std::fs::read_to_string(path).unwrap())
+            AclFile::parse(&std::fs::read_to_string(path).unwrap()).map_err(|e| e.to_string())
         })
         .unwrap();
         assert_eq!(Plugin::name(&acl), "acl-file");
@@ -266,7 +266,7 @@ mod tests {
             std::env::temp_dir().join(format!("mercuriod-reload-status-{}", std::process::id()));
         std::fs::write(&path, "topic read public/#").unwrap();
         let acl = Reloadable::load(path.to_str().unwrap(), |path| {
-            AclFile::parse(&std::fs::read_to_string(path).unwrap())
+            AclFile::parse(&std::fs::read_to_string(path).unwrap()).map_err(|e| e.to_string())
         })
         .unwrap();
         assert_eq!(
