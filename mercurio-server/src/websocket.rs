@@ -74,7 +74,8 @@ where
 
     let config = WebSocketConfig::default()
         .max_message_size(Some(max_message_size))
-        .max_frame_size(Some(max_message_size));
+        .max_frame_size(Some(max_message_size))
+        .max_write_buffer_size(max_message_size.saturating_mul(2).max(256 * 1024));
     let budget = ReadBudget {
         remaining: Arc::new(AtomicUsize::new(usize::MAX)),
         ceiling: max_message_size,

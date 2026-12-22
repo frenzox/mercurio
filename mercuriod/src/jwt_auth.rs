@@ -314,6 +314,11 @@ impl Jwks {
     }
 }
 
+/// Maximum JWKS HTTP response body size (256 KiB).
+const MAX_JWKS_BODY_BYTES: u64 = 256 * 1024;
+/// Maximum number of JWK entries processed from a JWKS response.
+const MAX_JWKS_KEYS: usize = 256;
+
 /// The signing keys at `url` that one of `algorithms` can use. Keys of other
 /// types, and ones this library cannot read, are skipped.
 fn fetch(
@@ -325,7 +330,11 @@ fn fetch(
         .get(url)
         .call()
         .and_then(|mut response| match response.status() {
-            status if status.is_success() => response.body_mut().read_to_string(),
+            status if status.is_success() => response
+                .body_mut()
+                .with_config()
+                .limit(MAX_JWKS_BODY_BYTES)
+                .read_to_string(),
             status => Err(ureq::Error::StatusCode(status.as_u16())),
         })
         .map_err(|e| match e {
@@ -337,6 +346,12 @@ fn fetch(
     let Some(keys) = set.get("keys").and_then(Value::as_array) else {
         return Err("not a key set: no keys array".to_string());
     };
+    if keys.len() > MAX_JWKS_KEYS {
+        return Err(format!(
+            "key set has {} keys, more than the {MAX_JWKS_KEYS} allowed",
+            keys.len()
+        ));
+    }
     let keys: Vec<KeyWithId> = keys
         .iter()
         .filter_map(|jwk| serde_json::from_value::<Jwk>(jwk.clone()).ok())

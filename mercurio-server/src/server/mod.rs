@@ -1428,9 +1428,15 @@ impl<St: MqttStore + 'static> Listener<St> {
                     ));
                 }
                 Accepted::Local(stream) => {
+                    let policy = Arc::new(ConnectPolicy {
+                        redirect: None,
+                        client_id_prefixes: Vec::new(),
+                        ..(*parts.policy).clone()
+                    });
                     let parts = HandlerParts {
                         auth_config: Arc::new(AuthConfig::default()),
                         chain: self.trusted_chain.clone(),
+                        policy,
                         local: true,
                         ..parts
                     };

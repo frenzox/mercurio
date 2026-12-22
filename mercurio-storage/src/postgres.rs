@@ -916,8 +916,16 @@ fn normalize_sslmode(url: &str) -> (String, bool) {
                 }
             }
         } else {
-            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-                i += 1;
+            // libpq allows backslash-escaping whitespace and quotes in unquoted
+            // keyword/value pairs (e.g. `password=foo\ sslmode=disable`).
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                } else if bytes[i].is_ascii_whitespace() {
+                    break;
+                } else {
+                    i += 1;
+                }
             }
         }
         let raw_val = &url[val_start..i];

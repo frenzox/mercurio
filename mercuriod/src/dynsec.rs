@@ -491,12 +491,13 @@ impl Data {
                     Some(Value::String(id)) => Some(id.clone()),
                     Some(_) => return Err("Invalid clientid".to_string()),
                 };
-                let (password, scram) = match args.get("password").and_then(Value::as_str) {
-                    Some(password) => {
+                let (password, scram) = match args.get("password") {
+                    None | Some(Value::Null) => (None, None),
+                    Some(Value::String(password)) => {
                         let (hash, scram) = hash_password(&username, password)?;
                         (Some(hash), Some(scram))
                     }
-                    None => (None, None),
+                    Some(_) => return Err("Invalid password".to_string()),
                 };
                 let description = Description::default().modified(args)?;
                 self.clients.push(Client {
@@ -1111,6 +1112,14 @@ fn handle_batch(
     for args in &commands {
         let command = args.get("command").and_then(Value::as_str).unwrap_or("");
         let mut response = json!({ "command": command });
+        if let Err(e) = validate_command_args(command, args) {
+            response["error"] = Value::String(e);
+            if let Some(correlation) = args.get("correlationData") {
+                response["correlationData"] = correlation.clone();
+            }
+            responses.push(response);
+            continue;
+        }
         // Before applying it: a deleted role or group no longer names
         // its holders
         let concerned = data.affected_by(command, args);
@@ -1198,8 +1207,80 @@ fn read(path: &str) -> Result<Data, String> {
         error!("{message}");
         message
     })?;
+    data.validate_acls(path)?;
     data.order();
     Ok(data)
+}
+
+/// Rejects unknown argument keys in dynamic-security commands so typos in
+/// revocation or modification arguments fail instead of silently succeeding.
+fn validate_command_args(command: &str, args: &Value) -> Result<(), String> {
+    let allowed: &[&str] = match command {
+        "createClient" | "modifyClient" => &[
+            "username",
+            "password",
+            "clientid",
+            "textname",
+            "textdescription",
+            "roles",
+            "groups",
+        ],
+        "deleteClient" | "enableClient" | "disableClient" | "getClient" => &["username"],
+        "setClientPassword" => &["username", "password"],
+        "addClientRole" => &["username", "rolename", "priority"],
+        "removeClientRole" => &["username", "rolename"],
+        "listClients"
+        | "listGroups"
+        | "listRoles"
+        | "getAnonymousGroup"
+        | "getDefaultACLAccess" => &["verbose", "count", "offset"],
+        "createRole" | "modifyRole" => &["rolename", "textname", "textdescription", "acls"],
+        "deleteRole" | "getRole" => &["rolename"],
+        "addRoleACL" => &["rolename", "acltype", "topic", "priority", "allow"],
+        "removeRoleACL" => &["rolename", "acltype", "topic"],
+        "createGroup" => &["groupname", "textname", "textdescription", "roles"],
+        "modifyGroup" => &[
+            "groupname",
+            "textname",
+            "textdescription",
+            "roles",
+            "clients",
+        ],
+        "deleteGroup" | "getGroup" | "setAnonymousGroup" => &["groupname"],
+        "addGroupRole" => &["groupname", "rolename", "priority"],
+        "removeGroupRole" => &["groupname", "rolename"],
+        "addGroupClient" => &["groupname", "username", "priority"],
+        "removeGroupClient" => &["groupname", "username"],
+        "setDefaultACLAccess" => &["acls"],
+        _ => return Ok(()),
+    };
+    if let Some(map) = args.as_object() {
+        for key in map.keys() {
+            if key == "command" || key == "correlationData" {
+                continue;
+            }
+            if !allowed.contains(&key.as_str()) {
+                return Err(format!("Unknown argument `{key}` for command `{command}`"));
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Data {
+    fn validate_acls(&self, source: &str) -> Result<(), String> {
+        for role in &self.roles {
+            for acl in &role.acls {
+                validate_subscribe_filter(&acl.topic).map_err(|e| {
+                    format!(
+                        "{source}: role `{}` has invalid ACL topic `{}`: {e}",
+                        role.rolename, acl.topic
+                    )
+                })?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Replaces the file in one step, so a crash never leaves half of it. The
@@ -1285,6 +1366,8 @@ fn from_mosquitto(file: &Value) -> Result<(Data, Vec<String>), String> {
                 ));
                 continue;
             };
+            validate_subscribe_filter(&topic)
+                .map_err(|e| format!("{at}: invalid ACL topic `{topic}`: {e}"))?;
             let allow = match acl.get("allow") {
                 None | Some(Value::Null) => false,
                 Some(Value::Bool(allow)) => *allow,

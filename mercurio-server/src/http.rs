@@ -190,40 +190,123 @@ enum Found {
 
 async fn find(dir: &Path, target: &str) -> Found {
     let not_found = Found::Status("404 Not Found");
-    let Some(path) = file_path(dir, target) else {
-        return not_found;
-    };
-    let Ok(root) = tokio::fs::canonicalize(dir).await else {
-        return not_found;
-    };
-    let Ok(canonical) = tokio::fs::canonicalize(&path).await else {
-        return not_found;
-    };
-    if !canonical.starts_with(&root) {
-        return not_found;
+    #[cfg(unix)]
+    {
+        let dir = dir.to_path_buf();
+        let target_owned = target.to_string();
+        match tokio::task::spawn_blocking(move || open_beneath_unix(&dir, &target_owned)).await {
+            Ok(Some(found)) => found,
+            _ => not_found,
+        }
     }
-    let Ok(metadata) = tokio::fs::metadata(&canonical).await else {
-        return not_found;
-    };
-    if metadata.is_dir() {
-        return match redirect(target) {
-            Some(location) => Found::Redirect(location),
-            None => not_found,
+    #[cfg(not(unix))]
+    {
+        let Some(path) = file_path(dir, target) else {
+            return not_found;
         };
+        let Ok(root) = tokio::fs::canonicalize(dir).await else {
+            return not_found;
+        };
+        let Ok(canonical) = tokio::fs::canonicalize(&path).await else {
+            return not_found;
+        };
+        if !canonical.starts_with(&root) {
+            return not_found;
+        }
+        let Ok(metadata) = tokio::fs::metadata(&canonical).await else {
+            return not_found;
+        };
+        if metadata.is_dir() {
+            return match redirect(target) {
+                Some(location) => Found::Redirect(location),
+                None => not_found,
+            };
+        }
+        if !metadata.is_file() {
+            return not_found;
+        }
+        let Ok(file) = File::open(&canonical).await else {
+            return not_found;
+        };
+        let Ok(opened) = file.metadata().await else {
+            return not_found;
+        };
+        if !opened.is_file() {
+            return not_found;
+        }
+        Found::File(file, canonical, opened.len())
     }
-    if !metadata.is_file() {
-        return not_found;
-    }
-    let Ok(file) = File::open(&canonical).await else {
-        return not_found;
+}
+
+/// Walks `target` component-by-component beneath `dir` using `openat` +
+/// `O_NOFOLLOW`, preventing symlink-swap TOCTOU races inside `dir`.
+#[cfg(unix)]
+fn open_beneath_unix(dir: &Path, target: &str) -> Option<Found> {
+    use std::{
+        ffi::CString,
+        os::unix::{
+            ffi::OsStrExt,
+            io::{AsRawFd, FromRawFd, OwnedFd},
+        },
     };
-    let Ok(opened) = file.metadata().await else {
-        return not_found;
-    };
-    if !opened.is_file() {
-        return not_found;
+
+    let raw_path = target.split(['?', '#']).next()?;
+    let relative = Path::new(raw_path.trim_start_matches('/'));
+    let mut segments: Vec<std::ffi::OsString> = Vec::new();
+    for component in relative.components() {
+        match component {
+            Component::Normal(part) => segments.push(part.to_os_string()),
+            _ => return None,
+        }
     }
-    Found::File(file, canonical, opened.len())
+    if raw_path.ends_with('/') {
+        segments.push(std::ffi::OsString::from("index.html"));
+    }
+    if segments.is_empty() {
+        return None;
+    }
+
+    let root_c = CString::new(dir.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `root_c` is a valid NUL-terminated path; returned fd is wrapped in OwnedFd.
+    let root_raw = unsafe {
+        libc::open(
+            root_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if root_raw < 0 {
+        return None;
+    }
+    let mut cur = unsafe { OwnedFd::from_raw_fd(root_raw) };
+
+    let last_idx = segments.len() - 1;
+    let mut resolved_path = dir.to_path_buf();
+    for (idx, seg) in segments.iter().enumerate() {
+        let seg_c = CString::new(seg.as_bytes()).ok()?;
+        let is_last = idx == last_idx;
+        let mut flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        if !is_last {
+            flags |= libc::O_DIRECTORY;
+        }
+        // SAFETY: `cur` is a valid directory fd and `seg_c` is a valid NUL-terminated component.
+        let next_raw = unsafe { libc::openat(cur.as_raw_fd(), seg_c.as_ptr(), flags) };
+        if next_raw < 0 {
+            return None;
+        }
+        cur = unsafe { OwnedFd::from_raw_fd(next_raw) };
+        resolved_path.push(seg);
+    }
+
+    let std_file = std::fs::File::from(cur);
+    let meta = std_file.metadata().ok()?;
+    if meta.is_dir() {
+        return redirect(target).map(Found::Redirect);
+    }
+    if !meta.is_file() {
+        return None;
+    }
+    let len = meta.len();
+    Some(Found::File(File::from_std(std_file), resolved_path, len))
 }
 
 /// Where a directory named by `target` is, with its trailing slash and
@@ -252,6 +335,7 @@ fn redirect(target: &str) -> Option<String> {
 
 /// The file `target` names under `dir`, `index.html` for targets ending in
 /// a slash. `None` for targets that would leave `dir`.
+#[cfg(any(not(unix), test))]
 fn file_path(dir: &Path, target: &str) -> Option<PathBuf> {
     let path = target.split(['?', '#']).next()?;
     let relative = Path::new(path.trim_start_matches('/'));

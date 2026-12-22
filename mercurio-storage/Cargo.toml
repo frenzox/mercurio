@@ -13,7 +13,7 @@ categories = ["network-programming", "database"]
 [features]
 # The `testing` module: the conformance suite every store should pass
 test-util = []
-sqlite = ["dep:rusqlite", "dep:tokio", "dep:tracing"]
+sqlite = ["dep:rusqlite", "dep:tokio", "dep:tracing", "dep:libc"]
 postgres = [
     "dep:tokio",
     "dep:tokio-postgres",
@@ -42,6 +42,9 @@ tokio-postgres-rustls = { version = "0.14", optional = true }
 rustls = { workspace = true, optional = true }
 webpki-roots = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "macros", "time"] }

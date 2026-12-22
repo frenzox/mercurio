@@ -108,9 +108,14 @@ pub fn init(config: &LoggingConfig, verbose: bool) -> Result<LogLevel, String> {
             )
             .init(),
         (None, Some(path)) => {
-            let file = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
+            let mut options = std::fs::OpenOptions::new();
+            options.create(true).append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o640);
+            }
+            let file = options
                 .open(path)
                 .map_err(|e| format!("Failed to open log file {}: {}", path, e))?;
             registry

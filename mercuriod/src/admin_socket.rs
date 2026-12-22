@@ -292,26 +292,59 @@ fn check_parent(path: &Path, own_uid: u32) -> Result<(), String> {
     for (depth, dir) in canonical.ancestors().enumerate() {
         let meta = fs::metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let mode = meta.mode();
+        let uid = meta.uid();
+        let trusted_owner = uid == 0
+            || uid == own_uid
+            || (depth > 0 && mode & 0o1000 != 0 && is_unmapped_overflow_uid(uid));
+        if !trusted_owner {
+            return Err(format!("{} belongs to another user", dir.display()));
+        }
         if depth == 0 {
-            if meta.uid() != 0 && meta.uid() != own_uid {
-                return Err(format!("{} belongs to another user", dir.display()));
-            }
             if mode & 0o022 != 0 {
                 return Err(format!("{} is writable by other users", dir.display()));
             }
-        } else if mode & 0o1000 == 0 {
-            if meta.uid() != 0 && meta.uid() != own_uid {
-                return Err(format!("{} belongs to another user", dir.display()));
-            }
-            if mode & 0o022 != 0 {
-                return Err(format!(
-                    "{} is writable by other users without the sticky bit",
-                    dir.display()
-                ));
-            }
+        } else if mode & 0o1000 == 0 && mode & 0o022 != 0 {
+            return Err(format!(
+                "{} is writable by other users without the sticky bit",
+                dir.display()
+            ));
         }
     }
     Ok(())
+}
+
+/// Whether `uid` is the kernel's `overflowuid` representing an unmapped owner
+/// outside the current Linux user namespace (such as host root owning `/tmp`
+/// inside a rootless container). On a host without UID remapping, `uid_map`
+/// maps `0..4294967295`, so real `nobody` (`65534`) returns `false`.
+fn is_unmapped_overflow_uid(uid: u32) -> bool {
+    let overflow = fs::read_to_string("/proc/sys/kernel/overflowuid")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(65534);
+    if uid != overflow {
+        return false;
+    }
+    let Ok(map) = fs::read_to_string("/proc/self/uid_map") else {
+        return false;
+    };
+    let mut has_entries = false;
+    for line in map.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(inside), Some(_outside), Some(len)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let (Ok(inside), Ok(len)) = (inside.parse::<u64>(), len.parse::<u64>()) else {
+            continue;
+        };
+        has_entries = true;
+        let uid64 = u64::from(uid);
+        if uid64 >= inside && uid64 < inside.saturating_add(len) {
+            return false;
+        }
+    }
+    has_entries
 }
 
 /// The group named `name`; None when the name is empty, and, with a

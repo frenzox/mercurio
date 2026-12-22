@@ -539,7 +539,11 @@ impl ListenerConfig {
             if mount_point.contains(['+', '#']) {
                 return Some(ConfigErrorKind::MountPointWildcard(mount_point.into()));
             }
-            if mount_point.starts_with('$') || mount_point.contains('\0') {
+            if mount_point.is_empty()
+                || !mount_point.ends_with('/')
+                || mount_point.starts_with('$')
+                || mount_point.contains('\0')
+            {
                 return Some(ConfigErrorKind::InvalidMountPoint(mount_point.into()));
             }
         }

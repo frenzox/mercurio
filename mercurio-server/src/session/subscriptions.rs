@@ -239,35 +239,61 @@ impl Session {
         }
 
         // Access control may wait on a plugin, so it runs before the
-        // session state is locked
+        // session state is locked. Pre-check subscription quota so a client at
+        // its limit cannot trigger thousands of ACL hook evaluations.
         let mut refused = Vec::with_capacity(packet.payload.len());
         let identity = self.identity().await;
-        let max_length = self.shared.state.lock().await.max_topic_filter_length;
+        let (max_length, mut remaining_quota, existing_filters) = {
+            let session = self.shared.state.lock().await;
+            let remaining = session
+                .max_subscriptions
+                .map(|max| max.saturating_sub(session.subscriptions.len()));
+            let existing: std::collections::HashSet<String> = if remaining.is_some() {
+                session.subscriptions.keys().cloned().collect()
+            } else {
+                std::collections::HashSet::new()
+            };
+            (session.max_topic_filter_length, remaining, existing)
+        };
+        let mut newly_counted = std::collections::HashSet::new();
         for sub in &packet.payload {
-            refused.push(
-                if sub.topic_filter.len() > max_length
-                    || validate_subscribe_filter(&sub.topic_filter).is_err()
-                {
-                    Some(ReasonCode::TopicFilterInvalid)
-                } else if !chain.is_empty() && !chain.is_trusted() {
-                    // The share group decides who gets each message, not which
-                    // messages flow, so only the topic filter is checked, as
-                    // mosquitto does
-                    let filter = parse_shared_subscription(&sub.topic_filter)
-                        .map_or(sub.topic_filter.as_str(), |(_, filter)| filter);
-                    if chain.may(&identity, filter, Access::Subscribe).await {
-                        None
-                    } else {
-                        warn!(
-                            "Client `{}` may not subscribe to `{}`",
-                            identity.client_id, sub.topic_filter
-                        );
-                        Some(ReasonCode::NotAuthorized)
-                    }
-                } else {
+            let reason = if sub.topic_filter.len() > max_length
+                || validate_subscribe_filter(&sub.topic_filter).is_err()
+            {
+                Some(ReasonCode::TopicFilterInvalid)
+            } else if remaining_quota.is_some()
+                && !existing_filters.contains(&sub.topic_filter)
+                && !newly_counted.contains(sub.topic_filter.as_str())
+                && remaining_quota == Some(0)
+            {
+                Some(ReasonCode::QuotaExceeded)
+            } else if !chain.is_empty() && !chain.is_trusted() {
+                // The share group decides who gets each message, not which
+                // messages flow, so only the topic filter is checked, as
+                // mosquitto does
+                let filter = parse_shared_subscription(&sub.topic_filter)
+                    .map_or(sub.topic_filter.as_str(), |(_, filter)| filter);
+                if chain.may(&identity, filter, Access::Subscribe).await {
                     None
-                },
-            );
+                } else {
+                    warn!(
+                        "Client `{}` may not subscribe to `{}`",
+                        identity.client_id, sub.topic_filter
+                    );
+                    Some(ReasonCode::NotAuthorized)
+                }
+            } else {
+                None
+            };
+            if reason.is_none()
+                && !existing_filters.contains(&sub.topic_filter)
+                && newly_counted.insert(sub.topic_filter.as_str())
+            {
+                if let Some(ref mut rem) = remaining_quota {
+                    *rem = rem.saturating_sub(1);
+                }
+            }
+            refused.push(reason);
         }
 
         let mut session = self.shared.state.lock().await;
