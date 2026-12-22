@@ -2,10 +2,12 @@
 
 use std::{fmt, io, path::Path, time::Duration};
 
-use mercurio_client::{cli::ConnectArgs, ClientError, Event, MqttClient, RequestOptions};
-use serde_json::{json, Value};
+use mercurio_client::{
+    ClientError, DisconnectReason, Event, MqttClient, RequestOptions, cli::ConnectArgs,
+};
+use serde_json::{Value, json};
 
-use crate::commands::{Request, DYNSEC_TOPIC};
+use crate::commands::{DYNSEC_TOPIC, Request};
 
 /// Why mercurioctl failed, which sets its exit status.
 #[derive(Debug, PartialEq)]
@@ -78,7 +80,15 @@ pub fn resolve(mut args: ConnectArgs, admin_socket: &Path) -> ConnectArgs {
             && !args.insecure
             && args.cert.is_none()
             && !args.ws;
-        if none_given && admin_socket.exists() {
+        let socket_present = match std::fs::metadata(admin_socket) {
+            Ok(_) => true,
+            // If we lack permission to stat the socket directory, keep targeting
+            // the admin socket so the user gets the permission hint instead of
+            // silently falling back to localhost:1883.
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => true,
+            Err(_) => false,
+        };
+        if none_given && socket_present {
             args.unix = Some(admin_socket.to_path_buf());
         }
     }
@@ -94,21 +104,27 @@ pub async fn send(
     request: &Request,
     wait: Duration,
 ) -> Result<Option<Value>, Failure> {
-    let outcome = tokio::time::timeout(wait, async {
-        let client = MqttClient::connect(args.to_connect_options())
+    let deadline = tokio::time::Instant::now() + wait;
+    let client =
+        match tokio::time::timeout_at(deadline, MqttClient::connect(args.to_connect_options()))
             .await
-            .map_err(|e| connection_failure(&target(args), e))?;
-        let result = ask(&client, request, wait).await;
-        Ok::<_, Failure>((client, result))
-    })
-    .await;
+        {
+            Ok(Ok(client)) => client,
+            Ok(Err(e)) => return Err(connection_failure(&target(args), e)),
+            Err(_) => {
+                return Err(Failure::Connection(format!(
+                    "{}: no answer while connecting within {} s",
+                    target(args),
+                    wait.as_secs()
+                )));
+            }
+        };
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let outcome = tokio::time::timeout_at(deadline, ask(&client, request, remaining)).await;
+    // The answer is in (or timed out); a slow goodbye must not change it
+    let _ = tokio::time::timeout(Duration::from_secs(1), client.disconnect()).await;
     match outcome {
-        Ok(Ok((client, result))) => {
-            // The answer is in; a slow goodbye must not change it
-            let _ = tokio::time::timeout(Duration::from_secs(1), client.disconnect()).await;
-            result
-        }
-        Ok(Err(failure)) => Err(failure),
+        Ok(result) => result,
         Err(_) => Err(no_answer(request, wait)),
     }
 }
@@ -171,14 +187,31 @@ async fn ask(
             }
             event = client.recv() => match event {
                 Some(Event::Disconnected { reason }) => {
-                    return Err(Failure::Connection(format!(
-                        "the broker closed the connection: {reason:?}"
-                    )));
+                    return Err(Failure::Connection(format_disconnect(&reason)));
                 }
                 Some(_) => {}
                 None => return Err(Failure::Connection("the connection closed".to_string())),
             },
         }
+    }
+}
+
+fn format_disconnect(reason: &DisconnectReason) -> String {
+    match reason {
+        DisconnectReason::ServerInitiated {
+            reason,
+            reason_string,
+            ..
+        } => match reason_string {
+            Some(why) => format!("the broker closed the connection: {reason} ({why})"),
+            None => format!("the broker closed the connection: {reason}"),
+        },
+        DisconnectReason::ConnectionClosed => "the broker closed the connection".to_string(),
+        DisconnectReason::KeepAliveTimeout => {
+            "the broker stopped answering keep-alive pings".to_string()
+        }
+        DisconnectReason::ProtocolError(why) => format!("protocol error: {why}"),
+        _ => "the connection was lost".to_string(),
     }
 }
 
@@ -247,7 +280,7 @@ mod tests {
     use clap::Parser;
     use serde_json::json;
 
-    use super::{answer, camel_case, connection_failure, resolve, response_prefix, Failure};
+    use super::{Failure, answer, camel_case, connection_failure, resolve, response_prefix};
     use crate::cli::Cli;
 
     #[test]

@@ -1,11 +1,12 @@
 //! `mercurioctl dynsec`: the commands of mercuriod's dynamic security
 //! plugin, named as `mosquitto_ctrl dynsec` names them, in kebab-case.
 
+use std::fmt;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 
 use clap::{Args, Subcommand};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::client::Failure;
 use crate::commands::named;
@@ -20,7 +21,7 @@ const ACL_TYPES: [&str; 4] = [
 /// The ACL types `set-default-acl-access` takes.
 const DEFAULT_ACL_TYPES: [&str; 3] = ["publishClientSend", "publishClientReceive", "subscribe"];
 
-#[derive(Subcommand, Debug)]
+#[derive(Subcommand)]
 pub enum Dynsec {
     /// Create a client, which logs in with its user name and password
     CreateClient {
@@ -210,6 +211,218 @@ pub enum Dynsec {
     },
     /// Show what clients may do where no ACL decides
     GetDefaultAclAccess,
+}
+
+impl fmt::Debug for Dynsec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted = |p: &Option<String>| p.as_ref().map(|_| "<redacted>");
+        match self {
+            Dynsec::CreateClient {
+                username,
+                password,
+                source,
+                roles,
+                groups,
+            } => f
+                .debug_struct("CreateClient")
+                .field("username", username)
+                .field("password", &redacted(password))
+                .field("source", source)
+                .field("roles", roles)
+                .field("groups", groups)
+                .finish(),
+            Dynsec::SetClientPassword {
+                username,
+                password,
+                source,
+            } => f
+                .debug_struct("SetClientPassword")
+                .field("username", username)
+                .field("password", &redacted(password))
+                .field("source", source)
+                .finish(),
+            Dynsec::ModifyClient {
+                username,
+                password,
+                source,
+                clientid,
+                text,
+                roles,
+                no_roles,
+                groups,
+                no_groups,
+            } => f
+                .debug_struct("ModifyClient")
+                .field("username", username)
+                .field("password", &redacted(password))
+                .field("source", source)
+                .field("clientid", clientid)
+                .field("text", text)
+                .field("roles", roles)
+                .field("no_roles", no_roles)
+                .field("groups", groups)
+                .field("no_groups", no_groups)
+                .finish(),
+            Dynsec::DeleteClient { username } => f
+                .debug_struct("DeleteClient")
+                .field("username", username)
+                .finish(),
+            Dynsec::EnableClient { username } => f
+                .debug_struct("EnableClient")
+                .field("username", username)
+                .finish(),
+            Dynsec::DisableClient { username } => f
+                .debug_struct("DisableClient")
+                .field("username", username)
+                .finish(),
+            Dynsec::AddClientRole {
+                username,
+                rolename,
+                priority,
+            } => f
+                .debug_struct("AddClientRole")
+                .field("username", username)
+                .field("rolename", rolename)
+                .field("priority", priority)
+                .finish(),
+            Dynsec::RemoveClientRole { username, rolename } => f
+                .debug_struct("RemoveClientRole")
+                .field("username", username)
+                .field("rolename", rolename)
+                .finish(),
+            Dynsec::GetClient { username } => f
+                .debug_struct("GetClient")
+                .field("username", username)
+                .finish(),
+            Dynsec::ListClients => f.write_str("ListClients"),
+            Dynsec::CreateGroup { groupname, roles } => f
+                .debug_struct("CreateGroup")
+                .field("groupname", groupname)
+                .field("roles", roles)
+                .finish(),
+            Dynsec::DeleteGroup { groupname } => f
+                .debug_struct("DeleteGroup")
+                .field("groupname", groupname)
+                .finish(),
+            Dynsec::ModifyGroup {
+                groupname,
+                text,
+                roles,
+                no_roles,
+                clients,
+                no_clients,
+            } => f
+                .debug_struct("ModifyGroup")
+                .field("groupname", groupname)
+                .field("text", text)
+                .field("roles", roles)
+                .field("no_roles", no_roles)
+                .field("clients", clients)
+                .field("no_clients", no_clients)
+                .finish(),
+            Dynsec::GetGroup { groupname } => f
+                .debug_struct("GetGroup")
+                .field("groupname", groupname)
+                .finish(),
+            Dynsec::ListGroups => f.write_str("ListGroups"),
+            Dynsec::AddGroupRole {
+                groupname,
+                rolename,
+                priority,
+            } => f
+                .debug_struct("AddGroupRole")
+                .field("groupname", groupname)
+                .field("rolename", rolename)
+                .field("priority", priority)
+                .finish(),
+            Dynsec::RemoveGroupRole {
+                groupname,
+                rolename,
+            } => f
+                .debug_struct("RemoveGroupRole")
+                .field("groupname", groupname)
+                .field("rolename", rolename)
+                .finish(),
+            Dynsec::AddGroupClient {
+                groupname,
+                username,
+                priority,
+            } => f
+                .debug_struct("AddGroupClient")
+                .field("groupname", groupname)
+                .field("username", username)
+                .field("priority", priority)
+                .finish(),
+            Dynsec::RemoveGroupClient {
+                groupname,
+                username,
+            } => f
+                .debug_struct("RemoveGroupClient")
+                .field("groupname", groupname)
+                .field("username", username)
+                .finish(),
+            Dynsec::SetAnonymousGroup { groupname } => f
+                .debug_struct("SetAnonymousGroup")
+                .field("groupname", groupname)
+                .finish(),
+            Dynsec::GetAnonymousGroup => f.write_str("GetAnonymousGroup"),
+            Dynsec::CreateRole { rolename } => f
+                .debug_struct("CreateRole")
+                .field("rolename", rolename)
+                .finish(),
+            Dynsec::DeleteRole { rolename } => f
+                .debug_struct("DeleteRole")
+                .field("rolename", rolename)
+                .finish(),
+            Dynsec::ModifyRole {
+                rolename,
+                text,
+                acls,
+                no_acls,
+            } => f
+                .debug_struct("ModifyRole")
+                .field("rolename", rolename)
+                .field("text", text)
+                .field("acls", acls)
+                .field("no_acls", no_acls)
+                .finish(),
+            Dynsec::GetRole { rolename } => f
+                .debug_struct("GetRole")
+                .field("rolename", rolename)
+                .finish(),
+            Dynsec::ListRoles => f.write_str("ListRoles"),
+            Dynsec::AddRoleAcl {
+                rolename,
+                acltype,
+                topic,
+                access,
+                priority,
+            } => f
+                .debug_struct("AddRoleAcl")
+                .field("rolename", rolename)
+                .field("acltype", acltype)
+                .field("topic", topic)
+                .field("access", access)
+                .field("priority", priority)
+                .finish(),
+            Dynsec::RemoveRoleAcl {
+                rolename,
+                acltype,
+                topic,
+            } => f
+                .debug_struct("RemoveRoleAcl")
+                .field("rolename", rolename)
+                .field("acltype", acltype)
+                .field("topic", topic)
+                .finish(),
+            Dynsec::SetDefaultAclAccess { acltype, access } => f
+                .debug_struct("SetDefaultAclAccess")
+                .field("acltype", acltype)
+                .field("access", access)
+                .finish(),
+            Dynsec::GetDefaultAclAccess => f.write_str("GetDefaultAclAccess"),
+        }
+    }
 }
 
 /// The free text of a client, group or role; "" clears it.
@@ -520,7 +733,7 @@ pub fn command(
 #[cfg(test)]
 mod tests {
     use clap::Parser;
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
 
     use super::Dynsec;
     use crate::cli::{Cli, Command};

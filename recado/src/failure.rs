@@ -19,12 +19,14 @@ pub enum Failure {
     Usage(String),
     /// `sub -W` ran out of time
     TimedOut(String),
+    /// A runtime I/O error reading input or writing output
+    Io(String),
 }
 
 impl Failure {
     pub fn exit_code(&self) -> u8 {
         match self {
-            Failure::Rejected(_) => 1,
+            Failure::Rejected(_) | Failure::Io(_) => 1,
             Failure::Connection(_) => 2,
             Failure::Usage(_) => USAGE,
             Failure::TimedOut(_) => 4,
@@ -69,7 +71,7 @@ impl From<ClientError> for Failure {
 
 impl From<std::io::Error> for Failure {
     fn from(error: std::io::Error) -> Self {
-        Failure::Usage(error.to_string())
+        Failure::Io(error.to_string())
     }
 }
 
@@ -79,7 +81,8 @@ impl fmt::Display for Failure {
             Failure::Rejected(message)
             | Failure::Connection(message)
             | Failure::Usage(message)
-            | Failure::TimedOut(message) => f.write_str(message),
+            | Failure::TimedOut(message)
+            | Failure::Io(message) => f.write_str(message),
         }
     }
 }

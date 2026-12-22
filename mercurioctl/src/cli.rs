@@ -1,6 +1,6 @@
 //! The command line.
 
-use clap::{builder::BoolishValueParser, Args, CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum, builder::BoolishValueParser};
 use clap_complete::Shell;
 use mercurio_client::cli::ConnectArgs;
 
@@ -52,6 +52,7 @@ pub fn command() -> clap::Command {
         ("port", "MERCURIOCTL_PORT"),
         ("client_id", "MERCURIOCTL_CLIENT_ID"),
         ("username", "MERCURIOCTL_USERNAME"),
+        ("auth_method", "MERCURIOCTL_AUTH_METHOD"),
         ("tls", "MERCURIOCTL_TLS"),
         ("cafile", "MERCURIOCTL_CAFILE"),
         ("insecure", "MERCURIOCTL_INSECURE"),
@@ -132,7 +133,7 @@ pub struct PageArgs {
     #[arg(long)]
     pub offset: Option<usize>,
     /// Show at most this many items, up to 1000 [default: 100]
-    #[arg(long)]
+    #[arg(long, value_parser = parse_count)]
     pub count: Option<usize>,
 }
 
@@ -332,6 +333,13 @@ pub enum BrokerCommand {
     },
 }
 
+fn parse_count(value: &str) -> Result<usize, String> {
+    match value.parse::<usize>() {
+        Ok(n) if n >= 1 => Ok(n),
+        _ => Err(format!("`{value}` must be at least 1")),
+    }
+}
+
 fn parse_reason_code(value: &str) -> Result<u8, String> {
     let parsed = match value
         .strip_prefix("0x")
@@ -347,7 +355,7 @@ fn parse_reason_code(value: &str) -> Result<u8, String> {
 mod tests {
     use clap::{CommandFactory, Parser};
 
-    use super::{command, completions, parse_reason_code, Cli, Command};
+    use super::{Cli, Command, command, completions, parse_reason_code};
 
     #[test]
     fn connection_options_name_their_variables() {
@@ -359,6 +367,7 @@ mod tests {
             "MERCURIOCTL_UNIX",
             "MERCURIOCTL_CLIENT_ID",
             "MERCURIOCTL_USERNAME",
+            "MERCURIOCTL_AUTH_METHOD",
             "MERCURIOCTL_PASSWORD",
             "MERCURIOCTL_TLS",
             "MERCURIOCTL_CAFILE",

@@ -62,8 +62,18 @@ async fn run(cli: Cli) -> Result<(), Failure> {
     let Some(data) = client::send(&connect, &request, wait).await? else {
         return Ok(());
     };
-    // A reader that went away, such as `head`, isn't an error
-    let _ = std::io::stdout().write_all(output::render(&request, &data, cli.json).as_bytes());
+    // A reader that went away, such as `head`, isn't an error; other I/O
+    // errors (ENOSPC, EIO) are reported.
+    if let Err(err) =
+        std::io::stdout().write_all(output::render(&request, &data, cli.json).as_bytes())
+    {
+        if err.kind() != std::io::ErrorKind::BrokenPipe {
+            return Err(Failure::Rejected {
+                code: None,
+                message: format!("failed to write output: {err}"),
+            });
+        }
+    }
     if request.name() == "reload" && output::reload_failed(&data) {
         return Err(Failure::Rejected {
             code: None,
