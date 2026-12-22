@@ -1658,7 +1658,7 @@ async fn a_ban_closes_matching_clients_without_their_will() {
 }
 
 #[tokio::test]
-async fn a_client_banned_while_it_connects_is_closed_once_up() {
+async fn a_client_banned_while_it_connects_is_refused_with_banned() {
     let slot = Arc::new(std::sync::OnceLock::new());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1672,17 +1672,27 @@ async fn a_client_banned_while_it_connects_is_closed_once_up() {
     let mut watcher = Client::connect(addr, "watcher").await;
     watcher.subscribe("wills/#").await;
 
-    // Passed the ban check before the ban existed, so it is accepted,
-    // then closed at once
-    let mut late = Client::connect_with(addr, with_will("late")).await;
-    let Some(ControlPacket::Disconnect(disconnect)) = late.receive().await else {
-        panic!("Expected DISCONNECT");
+    // Even if the ban was added after the initial check while CONNECT was in
+    // progress, the post-start ban check refuses immediately with Banned
+    // before sending CONNACK(Success) or retransmissions, and drops the will.
+    let mut late = Client {
+        stream: TcpStream::connect(addr).await.unwrap(),
+        buffer: BytesMut::new(),
+        version: ProtocolVersion::V5,
+        client_id: "late".into(),
     };
-    assert_eq!(disconnect.reason, ReasonCode::AdministrativeAction);
+    late.send(ControlPacket::Connect(with_will("late"))).await;
+    let Some(ControlPacket::ConnAck(connack)) = late.receive().await else {
+        panic!("Expected CONNACK");
+    };
+    assert_eq!(connack.reason_code, ReasonCode::Banned);
+    assert!(late.receive().await.is_none());
     assert!(watcher.receive().await.is_none(), "the will is dropped");
     let mut admin = admin_client(addr).await;
-    let details = wait_for(&mut admin, "late", |d| d["connected"] == false).await;
-    assert_eq!(details["willPending"], false);
+    let response = admin
+        .run(json!({"command": "getClient", "clientid": "late"}))
+        .await;
+    assert_eq!(response["code"], "notFound");
 }
 
 #[tokio::test]
