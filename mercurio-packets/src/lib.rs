@@ -28,15 +28,15 @@ pub mod unsubscribe;
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 
-use bytes::{Buf, BytesMut, buf::Take};
+use bytes::{buf::Take, Buf, BytesMut};
 
 use mercurio_core::{
-    Result,
     codec::{Decoder, Encoder, VariableByteInteger},
     error::{EncodeError, Error},
     properties::{AuthenticationData, AuthenticationMethod, UserProperty},
     protocol::ProtocolVersion,
     reason::ReasonCode,
+    Result,
 };
 
 use crate::{
@@ -599,7 +599,7 @@ mod tests {
 #[cfg(test)]
 mod robustness_tests {
     use std::{
-        panic::{AssertUnwindSafe, catch_unwind},
+        panic::{catch_unwind, AssertUnwindSafe},
         vec::Vec,
     };
 
@@ -891,13 +891,11 @@ mod robustness_tests {
             Err(Error::Reason(ReasonCode::ProtocolError))
         ));
         // Empty PUBLISH topic WITH Topic Alias 1 succeeds
-        assert!(
-            parse(
-                &[0x30, 0x06, 0x00, 0x00, 0x03, 0x23, 0x00, 0x01],
-                ProtocolVersion::V5
-            )
-            .is_ok()
-        );
+        assert!(parse(
+            &[0x30, 0x06, 0x00, 0x00, 0x03, 0x23, 0x00, 0x01],
+            ProtocolVersion::V5
+        )
+        .is_ok());
         // SUBSCRIBE with no_local on $share/ is ProtocolError [MQTT-3.8.3-4]
         let mut share_nl = vec![0x82, 0x00, 0x00, 0x01, 0x00];
         let filter = b"$share/g/a";

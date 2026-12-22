@@ -3,11 +3,11 @@
 use std::{fmt, io, path::Path, time::Duration};
 
 use mercurio_client::{
-    ClientError, DisconnectReason, Event, MqttClient, RequestOptions, cli::ConnectArgs,
+    cli::ConnectArgs, ClientError, DisconnectReason, Event, MqttClient, RequestOptions,
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
-use crate::commands::{DYNSEC_TOPIC, Request};
+use crate::commands::{Request, DYNSEC_TOPIC};
 
 /// Why mercurioctl failed, which sets its exit status.
 #[derive(Debug, PartialEq)]
@@ -280,7 +280,7 @@ mod tests {
     use clap::Parser;
     use serde_json::json;
 
-    use super::{Failure, answer, camel_case, connection_failure, resolve, response_prefix};
+    use super::{answer, camel_case, connection_failure, resolve, response_prefix, Failure};
     use crate::cli::Cli;
 
     #[test]

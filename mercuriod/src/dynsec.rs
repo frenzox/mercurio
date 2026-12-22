@@ -11,21 +11,21 @@ use std::{
     collections::BTreeSet,
     path::Path,
     sync::{
-        Arc, Mutex, OnceLock, RwLock,
         atomic::{AtomicU64, Ordering},
+        Arc, Mutex, OnceLock, RwLock,
     },
 };
 
 use argon2::{Argon2, PasswordVerifier};
 use bytes::Bytes;
 use mercurio_core::topic::{filter_covers, topic_matches_filter, validate_subscribe_filter};
-use mercurio_server::admin::{Admin, ClientQuery, DisconnectOptions, MAX_PAGE, Paging, SessionKey};
+use mercurio_server::admin::{Admin, ClientQuery, DisconnectOptions, Paging, SessionKey, MAX_PAGE};
 use mercurio_server::auth::{ScramCredentialStore, StoredCredentials};
 use mercurio_server::plugin::{
-    Access, BoxFuture, ClientInfo, Credentials, Decision, Plugin, PluginKind, PluginStatus, ready,
+    ready, Access, BoxFuture, ClientInfo, Credentials, Decision, Plugin, PluginKind, PluginStatus,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use tracing::error;
 use zeroize::Zeroize;
 
@@ -1770,12 +1770,10 @@ mod tests {
             .await
             .expect("an answer");
         assert!(String::from_utf8_lossy(&answer).contains("listClients"));
-        assert!(
-            security
-                .on_control(&ClientInfo::new("c", None), "v2", Bytes::new())
-                .await
-                .is_none()
-        );
+        assert!(security
+            .on_control(&ClientInfo::new("c", None), "v2", Bytes::new())
+            .await
+            .is_none());
         let _ = std::fs::remove_file(path);
     }
 
@@ -2846,12 +2844,10 @@ mod tests {
         // The keys survive saving and loading
         fixture.run_ok(json!([{ "command": "enableClient", "username": "c" }]));
         let reloaded = DynamicSecurity::load(&fixture.path).unwrap();
-        assert!(
-            reloaded
-                .scram_credentials(&ClientInfo::new("dev1", None), "c")
-                .await
-                .is_some()
-        );
+        assert!(reloaded
+            .scram_credentials(&ClientInfo::new("dev1", None), "c")
+            .await
+            .is_some());
     }
 
     #[test]

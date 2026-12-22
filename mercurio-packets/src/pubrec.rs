@@ -13,7 +13,7 @@ use mercurio_core::{
     reason::ReasonCode,
 };
 
-use crate::{Packet, PacketType, push_user_property, set_once};
+use crate::{push_user_property, set_once, Packet, PacketType};
 
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub struct PubRecProperties {
@@ -140,7 +140,7 @@ mod tests {
 
     use mercurio_core::{protocol::ProtocolVersion, reason::ReasonCode};
 
-    use crate::{Packet, pubrec::PubRecPacket};
+    use crate::{pubrec::PubRecPacket, Packet};
 
     #[test]
     fn test_pubrec_packet_encode_decode() {

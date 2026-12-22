@@ -11,18 +11,18 @@ use mercurio_core::{
     topic::validate_publish_topic,
 };
 use mercurio_packets::{
-    ControlPacket, puback::PubAckPacket, pubcomp::PubCompPacket, publish::PublishPacket,
-    pubrec::PubRecPacket, pubrel::PubRelPacket,
+    puback::PubAckPacket, pubcomp::PubCompPacket, publish::PublishPacket, pubrec::PubRecPacket,
+    pubrel::PubRelPacket, ControlPacket,
 };
 use mercurio_storage::{RetainedMessageStore, Write};
 use tracing::warn;
 
-use super::{Handled, Session, message_properties};
+use super::{message_properties, Handled, Session};
 use crate::{
     acl::Access,
     broker::Broker,
     error::{Error, Result},
-    plugin::{Chain, MessageAction, PluginMessage, is_control},
+    plugin::{is_control, Chain, MessageAction, PluginMessage},
 };
 
 /// Ends the connection of a client whose PUBLISH couldn't be stored, such

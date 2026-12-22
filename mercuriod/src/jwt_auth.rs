@@ -4,20 +4,20 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
 use jsonwebtoken::errors::ErrorKind;
 use jsonwebtoken::jwk::{Jwk, PublicKeyUse};
-use jsonwebtoken::{Algorithm, AlgorithmFamily, DecodingKey, Validation, decode, decode_header};
+use jsonwebtoken::{decode, decode_header, Algorithm, AlgorithmFamily, DecodingKey, Validation};
 use mercurio_core::reason::ReasonCode;
 use mercurio_server::admin::{Admin, DisconnectOptions, SessionKey};
 use mercurio_server::plugin::{
-    BoxFuture, ClientInfo, Credentials, Decision, Event, Plugin, PluginKind, PluginStatus, ready,
+    ready, BoxFuture, ClientInfo, Credentials, Decision, Event, Plugin, PluginKind, PluginStatus,
 };
 use serde_json::{Map, Value};
 use tracing::warn;
 
-use crate::config::{JwtAuthConfig, redacted_http_url};
+use crate::config::{redacted_http_url, JwtAuthConfig};
 use crate::http_auth::is_plaintext_to_remote;
 use crate::reload::Reload;
 
@@ -697,15 +697,15 @@ impl Reload for JwtAuth {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
     use std::time::{Duration, UNIX_EPOCH};
 
-    use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
     use jsonwebtoken::jwk::Jwk;
-    use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
-    use serde_json::{Value, json};
+    use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
+    use serde_json::{json, Value};
 
     use super::*;
     use crate::http_auth::tests::{backend_with_body, join_all};
@@ -1208,11 +1208,9 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(1100)).await;
         let token = rsa_token(Some("new"));
         let check = verifier.check_async(token.as_bytes());
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), check)
-                .await
-                .is_err()
-        );
+        assert!(tokio::time::timeout(Duration::from_millis(50), check)
+            .await
+            .is_err());
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert!(is_valid(verifier.check_async(token.as_bytes()).await));
         assert_eq!(backend.requests.load(Ordering::SeqCst), 2);

@@ -133,15 +133,13 @@ impl Pool {
             let registration = guest.init(&mut store, &self.config).await?;
             Ok::<_, wasmtime::Error>((guest, registration))
         };
-        let (guest, registration) = tokio::time::timeout(budget, init)
-            .await
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "plugin `{}`: init took longer than {:?}",
-                    self.name,
-                    self.timeout
-                )
-            })??;
+        let (guest, registration) = tokio::time::timeout(budget, init).await.map_err(|_| {
+            anyhow::anyhow!(
+                "plugin `{}`: init took longer than {:?}",
+                self.name,
+                self.timeout
+            )
+        })??;
         let registration =
             registration.map_err(|message| anyhow::anyhow!("plugin `{}`: {message}", self.name))?;
         let instance = Instance {
@@ -171,7 +169,10 @@ impl Pool {
             Ok(Ok(permit)) => permit,
             Ok(Err(_)) => return None,
             Err(_) => {
-                self.failed(format!("Took longer than {:?} waiting for {hook}", self.timeout));
+                self.failed(format!(
+                    "Took longer than {:?} waiting for {hook}",
+                    self.timeout
+                ));
                 return None;
             }
         };

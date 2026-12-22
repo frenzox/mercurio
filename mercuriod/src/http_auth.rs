@@ -131,10 +131,7 @@ impl HttpAuth {
                 redacted_http_url(url)
             );
         }
-        if let Some(url) = acl_url
-            .as_deref()
-            .filter(|url| is_plaintext_to_remote(url))
-        {
+        if let Some(url) = acl_url.as_deref().filter(|url| is_plaintext_to_remote(url)) {
             warn!(
                 "[auth.http] acl_url {} is plain HTTP to another host; use https://",
                 redacted_http_url(url)
@@ -1356,7 +1353,13 @@ pub(crate) mod tests {
     async fn test_reload_clears_acl_and_superuser_caches() {
         use crate::reload::Reload;
 
-        let acl = backend(Duration::ZERO, |_, n| if n == 0 { "200 OK" } else { "403 Forbidden" });
+        let acl = backend(Duration::ZERO, |_, n| {
+            if n == 0 {
+                "200 OK"
+            } else {
+                "403 Forbidden"
+            }
+        });
         let auth = acl_auth(acl.url);
         let alice = ClientInfo::new("c1", Some("alice".into()));
         assert_eq!(

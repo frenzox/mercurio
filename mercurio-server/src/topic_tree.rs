@@ -1,8 +1,8 @@
 use std::{
     collections::HashMap,
     sync::{
-        Arc, RwLock,
         atomic::{AtomicUsize, Ordering},
+        Arc, RwLock,
     },
 };
 

@@ -44,14 +44,7 @@ fn parse_v1(line: &[u8]) -> Result<Option<SocketAddr>> {
     let fields: Vec<&str> = line.split(' ').collect();
     match fields[..] {
         ["PROXY", "UNKNOWN", ..] => Ok(None),
-        [
-            "PROXY",
-            proto @ ("TCP4" | "TCP6"),
-            source,
-            dest,
-            src_port,
-            dst_port,
-        ] => {
+        ["PROXY", proto @ ("TCP4" | "TCP6"), source, dest, src_port, dst_port] => {
             let ip: IpAddr = source.parse().map_err(|_| invalid("bad source address"))?;
             let dest_ip: IpAddr = dest
                 .parse()

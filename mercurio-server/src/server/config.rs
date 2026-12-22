@@ -5,7 +5,7 @@ use std::{path::PathBuf, sync::Arc};
 
 use mercurio_core::qos::QoS;
 #[cfg(unix)]
-use tokio::net::{UnixListener, unix::UCred};
+use tokio::net::{unix::UCred, UnixListener};
 use tokio::{io::DuplexStream, net::TcpListener, sync::mpsc, time::Duration};
 
 use super::AddressRange;

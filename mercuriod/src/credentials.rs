@@ -6,7 +6,7 @@ use std::sync::Arc;
 use argon2::{Argon2, PasswordHash, PasswordVerifier};
 use mercurio_server::auth::{ScramCredentialStore, StoredCredentials};
 use mercurio_server::plugin::{
-    BoxFuture, ClientInfo, Credentials, Decision, Plugin, PluginKind, PluginStatus, ready,
+    ready, BoxFuture, ClientInfo, Credentials, Decision, Plugin, PluginKind, PluginStatus,
 };
 use subtle::ConstantTimeEq;
 use zeroize::Zeroize;
@@ -70,7 +70,7 @@ pub fn hash_new_password(password: &str) -> Result<(String, String), String> {
 /// credentials, such as `mosquitto_passwd` or an older `mercuriod`, leaves
 /// a digest that no longer matches, so the old password stops working.
 fn scram_binding(hash: &str) -> String {
-    use base64::{Engine, engine::general_purpose::STANDARD};
+    use base64::{engine::general_purpose::STANDARD, Engine};
     use sha2::{Digest, Sha256};
 
     STANDARD.encode(Sha256::digest(hash.as_bytes()))
@@ -139,7 +139,7 @@ impl Hash {
     /// `$7$<iterations>$<salt>$<hash>` and `$6$<salt>$<hash>`, whose salts
     /// and hashes are base64. The error does not repeat `stored`.
     fn parse(stored: &str) -> Result<Hash, &'static str> {
-        use base64::{Engine, engine::general_purpose::STANDARD};
+        use base64::{engine::general_purpose::STANDARD, Engine};
 
         let fields: Vec<&str> = stored.split('$').collect();
         let (iterations, salt, hash) = match fields[..] {

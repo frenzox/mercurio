@@ -328,8 +328,9 @@ async fn migrate(client: &tokio_postgres::Client) -> Result<()> {
                 0
             }
         };
-        let version_usize = usize::try_from(version)
-            .map_err(|_| StorageError::OperationFailed(format!("invalid schema version {version}")))?;
+        let version_usize = usize::try_from(version).map_err(|_| {
+            StorageError::OperationFailed(format!("invalid schema version {version}"))
+        })?;
         let pending = MIGRATIONS
             .get(version_usize..)
             .ok_or_else(|| newer_schema(version))?;
@@ -447,8 +448,9 @@ async fn check_schema(client: &tokio_postgres::Client) -> Result<()> {
         .db()?
     {
         let version: i32 = row.try_get(0).db()?;
-        let version_usize = usize::try_from(version)
-            .map_err(|_| StorageError::OperationFailed(format!("invalid schema version {version}")))?;
+        let version_usize = usize::try_from(version).map_err(|_| {
+            StorageError::OperationFailed(format!("invalid schema version {version}"))
+        })?;
         if version_usize > MIGRATIONS.len() {
             return Err(newer_schema(version));
         }

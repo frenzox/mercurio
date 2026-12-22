@@ -579,7 +579,9 @@ impl AuthExchange for WasmAuth {
                 _ => false,
             };
             if oversized_state || oversized_data {
-                tracing::warn!("Enhanced authentication plugin exceeded {MAX_AUTH_BYTES}-byte limit");
+                tracing::warn!(
+                    "Enhanced authentication plugin exceeded {MAX_AUTH_BYTES}-byte limit"
+                );
                 return AuthResult::failed(ReasonCode::NotAuthorized);
             }
             self.state = state;

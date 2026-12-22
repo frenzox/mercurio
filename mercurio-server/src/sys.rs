@@ -4,8 +4,8 @@
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc, RwLock,
         atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc, RwLock,
     },
     time::{Duration, Instant},
 };

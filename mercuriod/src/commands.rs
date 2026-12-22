@@ -4,11 +4,11 @@
 use std::sync::{Arc, OnceLock};
 
 use mercurio_server::{
-    admin::{Admin, AdminError, AdminExtension, ErrorCode, Paging, SessionKey, check_arguments},
+    admin::{check_arguments, Admin, AdminError, AdminExtension, ErrorCode, Paging, SessionKey},
     plugin::BoxFuture,
 };
-use serde::{Deserialize, de::DeserializeOwned};
-use serde_json::{Value, json};
+use serde::{de::DeserializeOwned, Deserialize};
+use serde_json::{json, Value};
 use tracing::info;
 
 use crate::bridge::BridgeStatus;
@@ -166,7 +166,7 @@ mod tests {
         admin::{AdminExtension, ErrorCode},
         server::{ListenerConfig, LocalConnector, LocalListener, Server, ServerConfig, Transport},
     };
-    use serde_json::{Value, json};
+    use serde_json::{json, Value};
     use tokio::net::TcpListener;
 
     use super::DaemonCommands;

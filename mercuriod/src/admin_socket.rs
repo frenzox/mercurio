@@ -14,7 +14,7 @@ use std::{
 };
 
 use mercurio_server::server::{ListenerConfig, Transport};
-use tokio::net::{UnixListener, unix::UCred};
+use tokio::net::{unix::UCred, UnixListener};
 use tracing::{info, warn};
 
 use crate::config::AdminConfig;

@@ -3,10 +3,10 @@ use std::{
     sync::{Arc, Weak},
 };
 
-use crate::CONNECTIONS;
 use crate::error::Error;
+use crate::CONNECTIONS;
 use tokio::{
-    sync::{Mutex, OwnedMutexGuard, watch},
+    sync::{watch, Mutex, OwnedMutexGuard},
     task::AbortHandle,
     time::{self, Duration},
 };
@@ -14,7 +14,7 @@ use tracing::info;
 use uuid::Uuid;
 
 use mercurio_core::{
-    message::{Message, unix_millis},
+    message::{unix_millis, Message},
     protocol::ProtocolVersion,
     qos::QoS,
     reason::ReasonCode,

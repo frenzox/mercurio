@@ -1676,7 +1676,7 @@ mod tests {
 
     use serde::Deserialize;
 
-    use super::{AdminConfig, Config, Protocol, StorageConfig, redacted_http_url, redacted_url};
+    use super::{redacted_http_url, redacted_url, AdminConfig, Config, Protocol, StorageConfig};
 
     #[test]
     fn test_tls_acceptor_builds_with_every_dependency_linked() {
@@ -1790,13 +1790,11 @@ mod tests {
         ])
         .unwrap_err();
         assert!(error.contains("`edge`"), "{error}");
-        assert!(
-            check(&[
-                "name = \"a\"",
-                "name = \"b\"\nclient_id = \"mercurio-bridge-a\""
-            ])
-            .is_err()
-        );
+        assert!(check(&[
+            "name = \"a\"",
+            "name = \"b\"\nclient_id = \"mercurio-bridge-a\""
+        ])
+        .is_err());
 
         // Not a single level of the state topic
         for invalid in [
@@ -1818,10 +1816,10 @@ mod tests {
         // Half a client certificate
         assert!(check(&["name = \"a\"\n[bridges.tls]\ncert_path = \"c.pem\""]).is_err());
         assert!(check(&["name = \"a\"\n[bridges.tls]\nkey_path = \"k.pem\""]).is_err());
-        assert!(
-            check(&["name = \"a\"\n[bridges.tls]\ncert_path = \"c.pem\"\nkey_path = \"k.pem\""])
-                .is_ok()
-        );
+        assert!(check(&[
+            "name = \"a\"\n[bridges.tls]\ncert_path = \"c.pem\"\nkey_path = \"k.pem\""
+        ])
+        .is_ok());
     }
 
     #[test]
@@ -2341,12 +2339,10 @@ mod tests {
         assert!(config.listeners.iter().any(|l| l.auth.is_some()));
         assert!(config.listeners.iter().any(|l| l.health && l.metrics));
         assert!(config.bridges.iter().any(|b| !b.topics.is_empty()));
-        assert!(
-            config
-                .bridges
-                .iter()
-                .any(|b| b.notification_topic.is_some())
-        );
+        assert!(config
+            .bridges
+            .iter()
+            .any(|b| b.notification_topic.is_some()));
 
         let storage = storage.as_table().unwrap();
         for (backend, keys) in [

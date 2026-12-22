@@ -277,7 +277,10 @@ impl MqttClient {
             return Ok((Box::new(stream), None));
         }
 
-        info!("Connecting to MQTT broker at {}:{}", options.host, options.port);
+        info!(
+            "Connecting to MQTT broker at {}:{}",
+            options.host, options.port
+        );
 
         let stream = timeout(
             connect_timeout,
@@ -343,7 +346,11 @@ impl MqttClient {
                 return Err(ClientError::Protocol("unexpected AUTH".into()));
             };
             let expected_method = authenticator.lock().method().to_string();
-            let got_method = auth.properties.auth_method.as_ref().map(|m| m.value.as_str());
+            let got_method = auth
+                .properties
+                .auth_method
+                .as_ref()
+                .map(|m| m.value.as_str());
             if got_method != Some(expected_method.as_str()) {
                 return Err(ClientError::BrokerViolation(ReasonCode::ProtocolError));
             }

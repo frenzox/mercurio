@@ -604,11 +604,7 @@ impl ScramClient {
         let without_proof = format!("c={},r={combined}", binding.channel_binding());
         let auth_message = format!("{first_bare},{server_first},{without_proof}");
         let mut signature = hmac(&stored_key(&ckey), auth_message.as_bytes());
-        let mut proof: Vec<u8> = ckey
-            .iter()
-            .zip(signature)
-            .map(|(k, s)| k ^ s)
-            .collect();
+        let mut proof: Vec<u8> = ckey.iter().zip(signature).map(|(k, s)| k ^ s).collect();
         let encoded_proof = STANDARD.encode(&proof);
         let mut srvkey = server_key(&salted);
         let server_signature = hmac(&srvkey, auth_message.as_bytes());
@@ -1130,7 +1126,10 @@ mod tests {
             client.start_with_nonce(CLIENT_NONCE).unwrap();
             client.respond(SERVER_FIRST.as_bytes()).unwrap();
             assert!(
-                matches!(client.finish(bad_final.as_bytes()), Err(Error::Malformed(_))),
+                matches!(
+                    client.finish(bad_final.as_bytes()),
+                    Err(Error::Malformed(_))
+                ),
                 "{bad_final}"
             );
         }

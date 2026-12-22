@@ -2,9 +2,9 @@
 
 use std::sync::{Arc, RwLock};
 
-use rustls::ServerConfig;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer};
+use rustls::ServerConfig;
 use tokio_rustls::TlsAcceptor;
 
 use crate::error::TlsError;

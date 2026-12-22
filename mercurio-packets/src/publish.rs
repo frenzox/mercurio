@@ -15,7 +15,7 @@ use mercurio_core::{
     reason::ReasonCode,
 };
 
-use crate::{Packet, PacketType, push_user_property, set_once};
+use crate::{push_user_property, set_once, Packet, PacketType};
 
 #[derive(Default, Debug, PartialEq, Eq, Clone)]
 /// MQTT 5 only.
