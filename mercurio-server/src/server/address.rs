@@ -90,11 +90,23 @@ impl AddressRange {
     }
 }
 
-impl std::str::FromStr for AddressRange {
-    type Err = String;
+/// Why an IP address or CIDR block could not be parsed into an [`AddressRange`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddressRangeError(String);
 
-    fn from_str(text: &str) -> std::result::Result<Self, String> {
-        let invalid = || format!("`{text}` is not an address or a CIDR block");
+impl std::fmt::Display for AddressRangeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AddressRangeError {}
+
+impl std::str::FromStr for AddressRange {
+    type Err = AddressRangeError;
+
+    fn from_str(text: &str) -> std::result::Result<Self, AddressRangeError> {
+        let invalid = || AddressRangeError(format!("`{text}` is not an address or a CIDR block"));
         let (address, prefix) = text.split_once('/').unwrap_or((text, ""));
         let network: IpAddr = address.parse().map_err(|_| invalid())?;
         let bits = if network.is_ipv4() { 32 } else { 128 };
@@ -111,9 +123,9 @@ impl std::str::FromStr for AddressRange {
         if let IpAddr::V6(v6) = network {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 if prefix < 96 {
-                    return Err(format!(
+                    return Err(AddressRangeError(format!(
                         "`{text}` is an IPv4-mapped block shorter than /96; write it as IPv4"
-                    ));
+                    )));
                 }
                 return Ok(AddressRange {
                     network: IpAddr::V4(v4),

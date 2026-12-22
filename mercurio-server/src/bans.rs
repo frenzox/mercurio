@@ -85,7 +85,10 @@ fn checked(key: &BanKey) -> Result<(String, Option<AddressRange>), AdminError> {
             "`prefix` is for client ids and user names; ban a CIDR block instead",
         ));
     }
-    let range: AddressRange = key.value.parse().map_err(AdminError::invalid_argument)?;
+    let range = key
+        .value
+        .parse::<AddressRange>()
+        .map_err(|e| AdminError::invalid_argument(e.to_string()))?;
     Ok((range.to_string(), Some(range)))
 }
 

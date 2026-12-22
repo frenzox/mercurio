@@ -73,12 +73,34 @@ pub struct AclFile {
     patterns: Vec<Rule>,
 }
 
+/// Why an ACL file could not be parsed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AclParseError {
+    line: usize,
+    message: String,
+}
+
+impl AclParseError {
+    /// 1-based line number where parsing failed.
+    pub fn line(&self) -> usize {
+        self.line
+    }
+}
+
+impl std::fmt::Display for AclParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "line {}: {}", self.line, self.message)
+    }
+}
+
+impl std::error::Error for AclParseError {}
+
 impl AclFile {
     /// Reads rules in mosquitto's ACL file format: `user`, `topic` and
     /// `pattern` lines, `%c` and `%u` standing for the client id and user
     /// name in patterns. Fails on a line it doesn't understand, or a topic
     /// that isn't a valid filter.
-    pub fn parse(contents: &str) -> Result<Self, String> {
+    pub fn parse(contents: &str) -> Result<Self, AclParseError> {
         let mut acl = AclFile::default();
         let mut current_user: Option<String> = None;
 
@@ -90,7 +112,10 @@ impl AclFile {
 
             let (keyword, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
             let rest = rest.trim();
-            let error = |message: &str| format!("line {}: {}", number + 1, message);
+            let error = |message: &str| AclParseError {
+                line: number + 1,
+                message: message.to_string(),
+            };
 
             match keyword {
                 "user" => {
@@ -412,13 +437,12 @@ mod tests {
 
     #[test]
     fn test_parse_errors_name_the_line() {
-        assert_eq!(
-            AclFile::parse("user alice\nallow everything").unwrap_err(),
-            "line 2: unknown keyword `allow`"
-        );
-        assert_eq!(
-            AclFile::parse("topic read").unwrap_err(),
-            "line 1: rule needs a topic"
-        );
+        let err = AclFile::parse("user alice\nallow everything").unwrap_err();
+        assert_eq!(err.line(), 2);
+        assert_eq!(err.to_string(), "line 2: unknown keyword `allow`");
+
+        let err = AclFile::parse("topic read").unwrap_err();
+        assert_eq!(err.line(), 1);
+        assert_eq!(err.to_string(), "line 1: rule needs a topic");
     }
 }

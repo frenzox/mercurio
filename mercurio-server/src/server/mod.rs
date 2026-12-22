@@ -77,7 +77,7 @@ mod config;
 mod pacing;
 
 pub(crate) use address::address_key;
-pub use address::AddressRange;
+pub use address::{AddressRange, AddressRangeError};
 use address::{AddressSlot, AddressSlots};
 use pacing::{Bucket, Pacing};
 
