@@ -392,7 +392,11 @@ where
 
         match ControlPacket::check(&self.read_buffer) {
             Ok(_) => {
-                let packet = ControlPacket::parse(&mut self.read_buffer, self.protocol_version)?;
+                let packet = ControlPacket::parse_with_limit(
+                    &mut self.read_buffer,
+                    self.protocol_version,
+                    self.max_packet_size,
+                )?;
                 Ok(Some(packet))
             }
             // Not enough bytes in the buffer to parse a packet

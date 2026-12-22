@@ -105,6 +105,11 @@ impl ControlPacket {
         }
     }
 
+    /// Default maximum packet size (1 MiB, fixed header included) enforced by
+    /// [`ControlPacket::parse`]. Use [`ControlPacket::parse_with_limit`] to
+    /// supply a custom limit.
+    pub const DEFAULT_MAX_PACKET_SIZE: usize = 1024 * 1024;
+
     /// The protocol version the CONNECT packet at the start of `frame` asks
     /// for, read without decoding the rest, so even a malformed CONNECT can
     /// be refused in the client's own protocol.
@@ -113,7 +118,8 @@ impl ControlPacket {
             return None;
         }
         let mut rest = frame.get(1..)?;
-        VariableByteInteger::decode(&mut rest).ok()?;
+        let remaining = VariableByteInteger::decode(&mut rest).ok()?.value() as usize;
+        let rest = rest.get(..remaining.min(rest.len()))?;
         let name_len = usize::from(u16::from_be_bytes([*rest.first()?, *rest.get(1)?]));
         let name = core::str::from_utf8(rest.get(2..2 + name_len)?).ok()?;
         let level = *rest.get(2 + name_len)?;
@@ -132,17 +138,36 @@ impl ControlPacket {
     }
 
     /// Removes one packet from the front of `src` and decodes it in the
-    /// wire format of `version`.
+    /// wire format of `version`, rejecting frames larger than
+    /// [`DEFAULT_MAX_PACKET_SIZE`](Self::DEFAULT_MAX_PACKET_SIZE).
     ///
     /// Returns `Error::PacketIncomplete`, with `src` untouched, until the
     /// whole packet is there. A packet that is malformed, or that doesn't use
     /// all its own bytes, is still removed from `src` and gives a reason code
     /// error, usually `MalformedPacket`. A CONNECT is read in the version it
     /// names, whatever `version` is.
+    ///
+    /// Note that MQTT 5 decoders normalize empty/default property blocks to
+    /// `None` for wire compactness.
     pub fn parse(src: &mut BytesMut, version: ProtocolVersion) -> crate::Result<ControlPacket> {
+        Self::parse_with_limit(src, version, Self::DEFAULT_MAX_PACKET_SIZE)
+    }
+
+    /// Like [`parse`](Self::parse), enforcing `max_packet_size` (fixed header
+    /// included) before waiting for or allocating the packet body. Returns
+    /// [`ReasonCode::PacketTooLarge`] when the fixed header advertises a frame
+    /// exceeding `max_packet_size`.
+    pub fn parse_with_limit(
+        src: &mut BytesMut,
+        version: ProtocolVersion,
+        max_packet_size: usize,
+    ) -> crate::Result<ControlPacket> {
         use ControlPacket::*;
 
         let frame_len = Self::frame_len(src)?;
+        if frame_len > max_packet_size {
+            return Err(ReasonCode::PacketTooLarge.into());
+        }
         if src.len() < frame_len {
             return Err(Error::PacketIncomplete);
         }

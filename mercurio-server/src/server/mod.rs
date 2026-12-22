@@ -1627,6 +1627,7 @@ where
         connection_info.tls_exporter = self.tls_exporter;
         connection_info.certificate = self.cert_identity.clone();
         connection_info.mount_point = self.mount_point.clone();
+        connection_info.local = self.local;
         self.connection_info = Some(Arc::new(connection_info));
 
         if let Some(redirect) = self.policy.redirect.clone() {

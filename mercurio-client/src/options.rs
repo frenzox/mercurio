@@ -801,8 +801,14 @@ impl ConnectOptions {
     }
 
     /// Restrict [`follow_redirects`](Self::follow_redirects) to these hosts
-    /// (case-insensitive exact host names or IP literals). Entries naming any
-    /// other host are skipped.
+    /// (case-insensitive exact host names or IP literals, optionally with a
+    /// `:port`, e.g. `"broker.example.com:8883"` or `"[::1]:8883"`).
+    ///
+    /// When an entry specifies a port, the redirect target must match both host
+    /// and port. When an entry omits the port, redirects are allowed only to
+    /// the current port or the standard port for the configured transport
+    /// (`1883`/`8883` for MQTT, `80`/`443` for WebSocket). Entries naming any
+    /// other host or port are skipped.
     pub fn redirect_allow_hosts(
         mut self,
         hosts: impl IntoIterator<Item = impl Into<String>>,
@@ -810,7 +816,7 @@ impl ConnectOptions {
         self.redirect_allowed_hosts = Some(
             hosts
                 .into_iter()
-                .map(|h| h.into().trim_matches(['[', ']']).to_ascii_lowercase())
+                .map(|h| h.into().trim().to_ascii_lowercase())
                 .collect(),
         );
         self

@@ -159,9 +159,15 @@ impl UnsubscribePacket {
             return Err(ReasonCode::ProtocolError.into());
         }
 
+        /// Maximum topic filters accepted in a single UNSUBSCRIBE packet.
+        const MAX_UNSUBSCRIPTIONS_PER_PACKET: usize = 4096;
+
         let mut payload = Vec::new();
 
         while buffer.has_remaining() {
+            if payload.len() >= MAX_UNSUBSCRIPTIONS_PER_PACKET {
+                return Err(ReasonCode::MalformedPacket.into());
+            }
             payload.push(UnsubscribePayload::decode(buffer)?);
         }
 

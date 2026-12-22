@@ -285,9 +285,16 @@ impl SubscribePacket {
             return Err(ReasonCode::ProtocolError.into());
         }
 
+        /// Maximum topic filters accepted in a single SUBSCRIBE packet to bound
+        /// decode-time memory amplification before server quota checks run.
+        const MAX_SUBSCRIPTIONS_PER_PACKET: usize = 4096;
+
         let mut payload = Vec::new();
 
         while buffer.has_remaining() {
+            if payload.len() >= MAX_SUBSCRIPTIONS_PER_PACKET {
+                return Err(ReasonCode::MalformedPacket.into());
+            }
             let sub = SubscribePayload::decode(buffer)?;
 
             // MQTT 3.x only defines the QoS bits; the rest are reserved [MQTT-3.8.3-4]

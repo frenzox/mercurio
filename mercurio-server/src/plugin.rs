@@ -169,6 +169,10 @@ pub struct ConnectionInfo {
     /// The connection's tls-exporter channel binding data (RFC 9266), for
     /// SCRAM-SHA-256-PLUS. None unless the connection is TLS 1.3.
     pub tls_exporter: Option<[u8; 32]>,
+    /// Whether this connection came through the broker's in-process
+    /// [`LocalConnector`](crate::server::LocalConnector) rather than a network
+    /// or Unix socket listener.
+    pub local: bool,
 }
 
 impl std::fmt::Debug for ConnectionInfo {
@@ -183,6 +187,7 @@ impl std::fmt::Debug for ConnectionInfo {
                 "tls_exporter",
                 &self.tls_exporter.as_ref().map(|_| "<redacted>"),
             )
+            .field("local", &self.local)
             .finish()
     }
 }
@@ -196,6 +201,7 @@ impl ConnectionInfo {
             certificate: None,
             mount_point: None,
             tls_exporter: None,
+            local: false,
         }
     }
 }
