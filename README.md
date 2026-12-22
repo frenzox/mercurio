@@ -154,7 +154,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Event::Message { topic, payload, .. } => {
                 println!("{topic}: {}", String::from_utf8_lossy(&payload));
             }
-            Event::Disconnected { reason } => eprintln!("disconnected: {reason:?}"),
+            Event::Disconnected { reason, .. } => eprintln!("disconnected: {reason:?}"),
             Event::Reconnected { .. } => eprintln!("reconnected"),
             // Event is non_exhaustive: later versions may add variants
             _ => {}

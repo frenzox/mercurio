@@ -43,6 +43,14 @@ pub struct SqliteStore {
     _lock: Option<Arc<File>>,
 }
 
+impl std::fmt::Debug for SqliteStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SqliteStore")
+            .field("on_disk", &self._lock.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 impl SqliteStore {
     /// Create a new SQLite store with the given database path.
     ///

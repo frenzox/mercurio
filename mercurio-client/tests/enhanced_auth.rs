@@ -139,7 +139,8 @@ async fn failed_reauthentication_ends_the_connection() {
             reason: DisconnectReason::ServerInitiated {
                 reason: ReasonCode::NotAuthorized,
                 ..
-            }
+            },
+            ..
         })
     ));
 }

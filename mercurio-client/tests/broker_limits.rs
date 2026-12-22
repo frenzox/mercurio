@@ -201,7 +201,8 @@ fn refused_as_too_large(answer: &[u8], event: Option<Event>) {
         matches!(
             event,
             Some(Event::Disconnected {
-                reason: DisconnectReason::ProtocolError(_)
+                reason: DisconnectReason::ProtocolError(_),
+                ..
             })
         ),
         "{event:?}"

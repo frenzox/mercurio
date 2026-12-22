@@ -186,7 +186,7 @@ async fn ask(
                 };
             }
             event = client.recv() => match event {
-                Some(Event::Disconnected { reason }) => {
+                Some(Event::Disconnected { reason, .. }) => {
                     return Err(Failure::Connection(format_disconnect(&reason)));
                 }
                 Some(_) => {}

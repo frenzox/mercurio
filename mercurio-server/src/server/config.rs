@@ -12,7 +12,7 @@ use super::AddressRange;
 use crate::{admin::AdminExtension, error::ConfigErrorKind, plugin::Plugin, tls::Tls};
 
 /// Authentication configuration for the server.
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct AuthConfig {
     /// Whether authentication is required. Credentials a client sends are
@@ -51,7 +51,7 @@ pub const DEFAULT_MAX_TOPIC_FILTER_LENGTH: usize = 1024;
 pub const DEFAULT_MAX_INFLIGHT: u16 = 64;
 
 /// Tunable limits of the broker.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Limits {
     /// How long a new connection may take, in all, to send its PROXY header,
@@ -278,6 +278,23 @@ impl Default for ServerConfig {
     }
 }
 
+impl std::fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerConfig")
+            .field("auth", &self.auth)
+            .field("limits", &self.limits)
+            .field("policy", &self.policy)
+            .field("sys_interval", &self.sys_interval)
+            .field("plugins", &self.plugins.len())
+            .field("plugin_timeout", &self.plugin_timeout)
+            .field("plugin_tick_interval", &self.plugin_tick_interval)
+            .field("has_admin_extension", &self.admin_extension.is_some())
+            .field("share_strategy", &self.share_strategy)
+            .field("share_redelivery", &self.share_redelivery)
+            .finish()
+    }
+}
+
 impl ServerConfig {
     /// What makes these broker-wide settings unservable, if anything.
     pub(super) fn problem(&self) -> Option<ConfigErrorKind> {
@@ -328,6 +345,7 @@ setters!(ServerConfig {
 });
 
 /// A socket to accept connections on.
+#[derive(Debug)]
 #[non_exhaustive]
 pub enum Socket {
     Tcp(TcpListener),
@@ -437,6 +455,33 @@ pub struct ListenerConfig {
     /// refused with Not Authorized. One user then has one session, and no
     /// client can take over another user's id.
     pub use_username_as_clientid: bool,
+}
+
+impl std::fmt::Debug for ListenerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ListenerConfig")
+            .field("listener", &self.listener)
+            .field("transport", &self.transport)
+            .field("has_tls", &self.tls.is_some())
+            .field("proxy_protocol", &self.proxy_protocol)
+            .field("proxy_from", &self.proxy_from)
+            .field("mount_point", &self.mount_point)
+            .field("auth", &self.auth)
+            .field("plugins", &self.plugins.as_ref().map(Vec::len))
+            .field("max_connections", &self.max_connections)
+            .field("http_dir", &self.http_dir)
+            .field("health", &self.health)
+            .field("metrics", &self.metrics)
+            .field("allowed_origins", &self.allowed_origins)
+            .field("trusted", &self.trusted)
+            .field("max_connection_rate", &self.max_connection_rate)
+            .field("max_packet_size", &self.max_packet_size)
+            .field("max_connect_packet_size", &self.max_connect_packet_size)
+            .field("max_keepalive", &self.max_keepalive)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("use_username_as_clientid", &self.use_username_as_clientid)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ListenerConfig {
@@ -559,12 +604,24 @@ setters!(ListenerConfig {
 #[derive(Clone)]
 pub struct LocalConnector(mpsc::UnboundedSender<DuplexStream>);
 
+impl std::fmt::Debug for LocalConnector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalConnector").finish_non_exhaustive()
+    }
+}
+
 /// The broker's end of a [`LocalConnector`], given to
 /// [`ServerBuilder::local_listener`](super::ServerBuilder::local_listener).
 pub struct LocalListener {
     pub(super) connections: mpsc::UnboundedReceiver<DuplexStream>,
     /// Handed out by [`Server::local_connector`](super::Server::local_connector)
     pub(super) connector: LocalConnector,
+}
+
+impl std::fmt::Debug for LocalListener {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalListener").finish_non_exhaustive()
+    }
 }
 
 impl LocalConnector {
@@ -603,7 +660,7 @@ pub enum Transport {
 }
 
 /// What the broker tells clients when they connect, beyond limits.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ConnectPolicy {
     /// Returned to MQTT 5 clients that ask for Response Information, with
@@ -630,7 +687,7 @@ setters!(ConnectPolicy {
 });
 
 /// Where clients are sent instead of being served.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Redirect {
     /// The server clients should use, in the form MQTT 5 clients expect,

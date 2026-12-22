@@ -1076,6 +1076,12 @@ fn auth_answer(
 #[must_use = "a publish's outcome is only known by awaiting it"]
 pub struct PendingPublish(oneshot::Receiver<Result<()>>);
 
+impl std::fmt::Debug for PendingPublish {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingPublish").finish_non_exhaustive()
+    }
+}
+
 impl Future for PendingPublish {
     type Output = Result<()>;
 

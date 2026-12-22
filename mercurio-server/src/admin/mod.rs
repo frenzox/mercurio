@@ -51,6 +51,15 @@ pub struct Admin {
     inner: Arc<Inner>,
 }
 
+impl std::fmt::Debug for Admin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Admin")
+            .field("storage", &self.inner.storage)
+            .field("listeners", &self.inner.listeners.len())
+            .finish_non_exhaustive()
+    }
+}
+
 struct Inner {
     directory: Arc<dyn Directory>,
     retained: Arc<dyn RetainedMessageStore>,
@@ -201,7 +210,7 @@ impl<T> Page<T> {
 }
 
 /// Which clients `listClients` returns.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ClientQuery {
     pub connected: Option<bool>,

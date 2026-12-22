@@ -10,7 +10,7 @@ use tokio_rustls::TlsAcceptor;
 use crate::error::TlsError;
 
 /// TLS configuration for the server.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TlsConfig {
     /// Path to the certificate file (PEM format)

@@ -173,8 +173,9 @@ async fn disconnected(client: &MqttClient, wait: Duration) -> Option<ReasonCode>
             Err(_) => return None,
             Ok(Some(Event::Disconnected {
                 reason: DisconnectReason::ServerInitiated { reason, .. },
+                ..
             })) => return Some(reason),
-            Ok(Some(Event::Disconnected { reason })) => panic!("disconnected: {reason:?}"),
+            Ok(Some(Event::Disconnected { reason, .. })) => panic!("disconnected: {reason:?}"),
             Ok(Some(_)) => {}
             Ok(None) => panic!("the client stopped without a Disconnected event"),
         }

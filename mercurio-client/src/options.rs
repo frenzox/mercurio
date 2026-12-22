@@ -28,7 +28,7 @@ const DEFAULT_RECONNECT_MAX: Duration = Duration::from_secs(60);
 
 /// Exponential backoff with jitter: the waits between attempts to reach a
 /// broker, doubling from `min` up to `max`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Backoff {
     min: Duration,
     max: Duration,
@@ -224,7 +224,7 @@ impl MessageProperties {
 ///     .response_prefix("replies")
 ///     .qos(QoS::AtMostOnce);
 /// ```
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestOptions {
     pub(crate) timeout: Duration,
     pub(crate) response_prefix: Option<String>,
@@ -266,7 +266,7 @@ impl RequestOptions {
 }
 
 /// Will message configuration, built with [`Will::new`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Will {
     pub topic: String,

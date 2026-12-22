@@ -62,7 +62,7 @@ async fn main() -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
             Event::Message { topic, payload, .. } =&gt; {
                 println!("{topic}: {}", String::from_utf8_lossy(&amp;payload));
             }
-            Event::Disconnected { reason } =&gt; eprintln!("disconnected: {reason:?}"),
+            Event::Disconnected { reason, .. } =&gt; eprintln!("disconnected: {reason:?}"),
             Event::Reconnected { .. } =&gt; eprintln!("reconnected"),
             Event::Stopped { error, .. } =&gt; eprintln!("gave up: {error}"),
             // Event and its variants are non_exhaustive: later versions
@@ -153,7 +153,7 @@ let properties = MessageProperties::default()
 client
     .publish_with_properties("requests/lamp", r#"{"on":true}"#, QoS::AtLeastOnce, false, properties)
     .await?;</pre>
-<p>Received messages carry their properties in <code>Event::Message { properties, .. }</code>, along with <code>qos</code>, <code>retain</code> and the <code>subscription_ids</code> they matched. <code>MessageProperties</code>, <code>Will</code>, <code>SubscribeResult</code> and <code>UnsubscribeResult</code> are <code>#[non_exhaustive]</code>, as are the struct-like variants of <code>Event</code>, <code>DisconnectReason</code> and <code>ClientError</code> apart from <code>Event::Disconnected</code>: build them with their constructors and setters, and match them with <code>..</code>, so new fields don't break your code.</p>
+<p>Received messages carry their properties in <code>Event::Message { properties, .. }</code>, along with <code>qos</code>, <code>retain</code> and the <code>subscription_ids</code> they matched. <code>MessageProperties</code>, <code>Will</code>, <code>SubscribeResult</code> and <code>UnsubscribeResult</code> are <code>#[non_exhaustive]</code>, as are the struct-like variants of <code>Event</code>, <code>DisconnectReason</code> and <code>ClientError</code>: build them with their constructors and setters, and match them with <code>..</code>, so new fields don't break your code.</p>
 
 <h2>Request and response</h2>
 <pre>use std::time::Duration;

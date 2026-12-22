@@ -17,7 +17,7 @@ use mercurio_core::{
 
 use crate::{push_user_property, set_once, Packet, PacketType};
 
-#[derive(Clone, Default, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
 pub struct ConnAckFlags {
     /// Whether the server resumed a session it already held for this client.
     /// Always false after a CONNECT with clean start [MQTT-3.2.2-2].

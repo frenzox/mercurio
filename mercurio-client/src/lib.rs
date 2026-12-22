@@ -40,7 +40,7 @@ pub use scram::ScramSha256;
 // Types of the public API that come from other crates, so applications
 // need no direct dependency on them
 pub use bytes::Bytes;
-pub use mercurio_core::error::Error as PacketError;
+pub use mercurio_core::error::{EncodeError, Error as PacketError};
 pub use mercurio_core::protocol::ProtocolVersion;
 pub use mercurio_core::qos::QoS;
 pub use mercurio_core::reason::ReasonCode;

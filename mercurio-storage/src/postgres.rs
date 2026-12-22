@@ -575,11 +575,27 @@ pub struct PostgresStore {
     lost: Option<watch::Sender<bool>>,
 }
 
+impl std::fmt::Debug for PostgresStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PostgresStore")
+            .field("exclusive", &self.lost.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 /// The database, held by one broker at a time; see
 /// [`PostgresStore::connect_exclusive`]. Dropping it releases the database.
 pub struct DatabaseLock {
     heartbeat: JoinHandle<()>,
     lost: watch::Receiver<bool>,
+}
+
+impl std::fmt::Debug for DatabaseLock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DatabaseLock")
+            .field("is_lost", &self.is_lost())
+            .finish_non_exhaustive()
+    }
 }
 
 impl DatabaseLock {

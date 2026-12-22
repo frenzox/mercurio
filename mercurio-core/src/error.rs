@@ -70,7 +70,7 @@ impl From<EncodeError> for Error {
 
 /// Why a value can't be encoded: MQTT can't carry it, or the receiver
 /// would have to refuse it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum EncodeError {
     /// A string or binary value longer than 65,535 bytes.

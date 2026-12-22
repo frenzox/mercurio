@@ -149,7 +149,7 @@ impl std::fmt::Display for SessionKey {
 }
 
 /// Serializable session state for persistence.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionState {
     pub client_id: String,
     pub subscriptions: Vec<StoredSubscription>,
@@ -199,7 +199,7 @@ impl StoredSubscription {
 }
 
 /// Will message for persistence.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredWillMessage {
     pub topic: String,
     pub payload: Bytes,
@@ -242,7 +242,7 @@ pub trait BanStore: Send + Sync {
 }
 
 /// Inflight message for QoS 1/2 tracking.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InflightMessage {
     pub packet_id: u16,
     pub topic: String,
@@ -517,7 +517,7 @@ pub trait BatchStore: Send + Sync {
 }
 
 /// A client's stored session with everything stored with it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredClient {
     pub session: SessionState,
     pub will: Option<StoredWillMessage>,

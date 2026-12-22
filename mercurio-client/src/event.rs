@@ -29,6 +29,7 @@ pub enum Event {
     /// The connection ended. With reconnection on, the client tries again
     /// and reports `Reconnected`, or `Stopped` if the broker refuses it
     /// for good; otherwise no more events follow.
+    #[non_exhaustive]
     Disconnected { reason: DisconnectReason },
 
     /// The client reconnected after losing the connection. Without
@@ -52,7 +53,7 @@ pub enum Event {
 }
 
 /// The answer to [`MqttClient::request`](crate::MqttClient::request).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Response {
     /// The response topic it came on
@@ -63,7 +64,7 @@ pub struct Response {
 
 /// Identifies a received message to acknowledge, with manual
 /// acknowledgement on. Only the connection it came on can acknowledge it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AckToken {
     /// Counts deliveries for the whole life of the client
     pub(crate) delivery: u64,
@@ -71,7 +72,7 @@ pub struct AckToken {
 }
 
 /// Reason for disconnection.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DisconnectReason {
     /// Client initiated disconnect.
@@ -135,7 +136,7 @@ pub struct ConnAckInfo {
 }
 
 /// Result of a subscription request.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SubscribeResult {
     pub topic: String,
@@ -147,7 +148,7 @@ pub struct SubscribeResult {
 }
 
 /// Result of unsubscribing from one topic filter.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct UnsubscribeResult {
     pub topic: String,
