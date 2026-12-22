@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.2](https://github.com/frenzox/mercurio/compare/mercurio-storage-v0.4.1...mercurio-storage-v0.4.2) - 2026-12-22
+
+### Fixed
+
+- *(storage)* enable tracing under the sqlite feature
+- *(storage)* fix SQLite cursor index seeks, async gate, and MemoryStore load_clients
+- *(storage)* encode properties eagerly, fence before migrate, and harden postgres store
+
+### Other
+
+- *(deps)* bump the cargo group and adapt to the new APIs
+- format workspace with rustfmt
+
 ## [0.4.1](https://github.com/frenzox/mercurio/compare/mercurio-storage-v0.4.0...mercurio-storage-v0.4.1) - 2026-11-30
 
 ### Other

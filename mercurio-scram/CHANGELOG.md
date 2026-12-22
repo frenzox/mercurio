@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/frenzox/mercurio/compare/mercurio-scram-v0.2.1...mercurio-scram-v0.3.0) - 2026-12-22
+
+### Fixed
+
+- *(scram)* cap PBKDF2 iterations, zeroize secrets, add y,, binding, and tighten ABNF
+
+### Other
+
+- format workspace with rustfmt
+
 ## [0.2.1](https://github.com/frenzox/mercurio/compare/mercurio-scram-v0.2.0...mercurio-scram-v0.2.1) - 2026-11-30
 
 ### Other
