@@ -65,7 +65,7 @@ struct Rule {
 }
 
 /// Access control list in mosquitto's `acl_file` format.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct AclFile {
     anonymous: Vec<Rule>,
     users: HashMap<String, Vec<Rule>>,

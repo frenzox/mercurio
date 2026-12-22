@@ -800,6 +800,16 @@ pub struct ServerBuilder<St: MqttStore + 'static = MemoryStore> {
     storage: Arc<St>,
 }
 
+impl<St: MqttStore + 'static> std::fmt::Debug for ServerBuilder<St> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerBuilder")
+            .field("config", &self.config)
+            .field("listeners", &self.listeners.len())
+            .field("has_local_listener", &self.local_listener.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 impl Server<MemoryStore> {
     /// A broker without listeners, keeping its state in memory, with the
     /// default settings.
@@ -1073,6 +1083,16 @@ pub struct Server<St: MqttStore + 'static> {
     plugin_timeout: Duration,
     plugin_tick_interval: Duration,
     sys_interval: Option<Duration>,
+}
+
+impl<St: MqttStore + 'static> std::fmt::Debug for Server<St> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Server")
+            .field("admin", &self.admin)
+            .field("plugins", &self.plugins.len())
+            .field("sys_interval", &self.sys_interval)
+            .finish_non_exhaustive()
+    }
 }
 
 /// How often expired retained messages are removed from storage.

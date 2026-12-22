@@ -33,6 +33,7 @@ use crate::plugin::{
 ///
 /// Expects authentication data in the format: `\0username\0password`
 /// where the first byte is NUL (authorization identity is empty).
+#[derive(Clone)]
 pub struct PlainAuth {
     /// Map of username -> password for credential validation.
     credentials: Arc<HashMap<String, String>>,
@@ -162,6 +163,7 @@ fn same_password(stored: &[u8], given: &[u8]) -> bool {
 /// It answers only for the users it holds: a wrong password is denied, and
 /// an unknown user is left to the next plugin, so it can sit in front of
 /// another source of users.
+#[derive(Clone)]
 pub struct SimpleCredentialValidator {
     credentials: HashMap<String, String>,
 }
@@ -243,6 +245,17 @@ pub struct ScramAuth<S: ?Sized> {
     decoy_iterations: u32,
     decoy_secret: Option<[u8; 32]>,
     require_channel_binding: bool,
+}
+
+impl<S: ?Sized> Clone for ScramAuth<S> {
+    fn clone(&self) -> Self {
+        Self {
+            store: Arc::clone(&self.store),
+            decoy_iterations: self.decoy_iterations,
+            decoy_secret: self.decoy_secret,
+            require_channel_binding: self.require_channel_binding,
+        }
+    }
 }
 
 impl<S: ScramCredentialStore + ?Sized> ScramAuth<S> {

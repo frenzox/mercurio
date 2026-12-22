@@ -74,7 +74,7 @@ pub enum TlsError {
 }
 
 /// A listener or broker setting that can't be served.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ConfigError {
     /// Its position among the broker's listeners, from 0, in the order
@@ -122,7 +122,11 @@ impl fmt::Display for ConfigError {
     }
 }
 
-impl std::error::Error for ConfigError {}
+impl std::error::Error for ConfigError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.kind)
+    }
+}
 
 /// What is wrong with a listener's settings.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

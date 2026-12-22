@@ -21,7 +21,7 @@ use crate::{
 };
 
 /// How many messages one session may have waiting to be sent.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct QueueLimits {
     /// QoS 0 messages are dropped once this many messages are queued.
