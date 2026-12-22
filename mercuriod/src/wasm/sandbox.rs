@@ -394,7 +394,7 @@ impl WasiHttpHooks for AllowHttp {
                 .find(|rule| rule.matches(*scheme, host, *port))
                 .cloned()
         });
-        let Some(((_scheme, host, port), rule)) = parsed.zip(matched) else {
+        let Some(((scheme, host, port), rule)) = parsed.zip(matched) else {
             let shown = request
                 .uri()
                 .authority()
@@ -408,13 +408,15 @@ impl WasiHttpHooks for AllowHttp {
         };
         let plugin_name = Arc::clone(&self.name);
         Box::new(async move {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+                .await
+                .map_err(|_| wasmtime_wasi_http::Error::HttpRequestDenied)?
+                .collect();
+            if addrs.is_empty() {
+                return Err(wasmtime_wasi_http::Error::HttpRequestDenied);
+            }
             if !rule.allow_non_global {
-                let addrs = tokio::net::lookup_host((host.as_str(), port))
-                    .await
-                    .map_err(|_| wasmtime_wasi_http::Error::HttpRequestDenied)?;
-                let mut found = false;
-                for addr in addrs {
-                    found = true;
+                for addr in &addrs {
                     if !is_global_ip(addr.ip()) {
                         tracing::warn!(
                             plugin = %plugin_name,
@@ -424,11 +426,9 @@ impl WasiHttpHooks for AllowHttp {
                         return Err(wasmtime_wasi_http::Error::HttpRequestDenied);
                     }
                 }
-                if !found {
-                    return Err(wasmtime_wasi_http::Error::HttpRequestDenied);
-                }
             }
-            let (response, io) = wasmtime_wasi_http::default_send_request(request, options).await?;
+            let (response, io) =
+                send_pinned_request(request, options, scheme, &host, port, &addrs).await?;
             Ok((
                 response.map(BodyExt::boxed_unsync),
                 Box::new(io) as IoFuture,
@@ -468,8 +468,194 @@ fn request_target(uri: &http::Uri) -> Option<(HttpScheme, String, u16)> {
     Some((scheme, host, port))
 }
 
+/// Sends an outgoing WASI HTTP request directly to pre-resolved, validated
+/// `addrs`, preventing DNS-rebinding TOCTOU while preserving the original
+/// `Host` header and TLS SNI (`host`).
+async fn send_pinned_request(
+    mut req: http::Request<wasmtime_wasi_http::WasiBody>,
+    options: Option<wasmtime_wasi_http::RequestOptions>,
+    scheme: HttpScheme,
+    host: &str,
+    port: u16,
+    addrs: &[SocketAddr],
+) -> wasmtime_wasi_http::Result<(
+    http::Response<impl http_body::Body<Data = bytes::Bytes, Error = wasmtime_wasi_http::Error>>,
+    impl Future<Output = wasmtime_wasi_http::Result<()>> + Send,
+)> {
+    use core::future::poll_fn;
+    use core::pin::{pin, Pin};
+    use core::task::{ready, Context, Poll};
+    use std::time::Duration;
+    use tokio::io::{AsyncRead, AsyncWrite};
+    use tokio::net::TcpStream;
+    use wasmtime_wasi_http::Error;
+
+    trait TokioStream: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static {}
+    impl<T: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static> TokioStream for T {}
+
+    let use_tls = scheme == HttpScheme::Https;
+    let default_port = if use_tls { 443 } else { 80 };
+    if !req.headers().contains_key(http::header::HOST) {
+        let host_header = if host.contains(':') {
+            if port == default_port {
+                format!("[{host}]")
+            } else {
+                format!("[{host}]:{port}")
+            }
+        } else if port == default_port {
+            host.to_string()
+        } else {
+            format!("{host}:{port}")
+        };
+        if let Ok(value) = http::header::HeaderValue::from_str(&host_header) {
+            req.headers_mut().insert(http::header::HOST, value);
+        }
+    }
+
+    let connect_timeout = options
+        .and_then(|r| r.connect_timeout)
+        .unwrap_or(Duration::from_secs(600));
+    let first_byte_timeout = options
+        .and_then(|r| r.first_byte_timeout)
+        .unwrap_or(Duration::from_secs(600));
+    let between_bytes_timeout = options
+        .and_then(|r| r.between_bytes_timeout)
+        .unwrap_or(Duration::from_secs(600));
+
+    let connect = async {
+        let stream = TcpStream::connect(addrs).await.map_err(Error::Connect)?;
+        let stream: Box<dyn TokioStream> = if use_tls {
+            let root_cert_store = rustls::RootCertStore {
+                roots: webpki_roots::TLS_SERVER_ROOTS.into(),
+            };
+            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+            let config = rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(|_| Error::HttpRequestDenied)?
+                .with_root_certificates(root_cert_store)
+                .with_no_client_auth();
+            let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+            let domain = match host.parse::<IpAddr>() {
+                Ok(ip) => rustls::pki_types::ServerName::from(ip),
+                Err(_) => rustls::pki_types::ServerName::try_from(host)
+                    .map_err(|_| Error::HttpRequestUriInvalid)?
+                    .to_owned(),
+            };
+            let tls_stream = connector
+                .connect(domain, stream)
+                .await
+                .map_err(Error::Tls)?;
+            Box::new(tls_stream)
+        } else {
+            Box::new(stream)
+        };
+        hyper::client::conn::http1::Builder::new()
+            .handshake(wasmtime_wasi_http::io::TokioIo::new(stream))
+            .await
+            .map_err(Error::from)
+    };
+    let (mut sender, conn) = tokio::time::timeout(connect_timeout, connect)
+        .await
+        .map_err(|_| Error::ConnectionTimeout)??;
+
+    *req.uri_mut() = http::Uri::builder()
+        .path_and_query(
+            req.uri()
+                .path_and_query()
+                .map(|p| p.as_str())
+                .unwrap_or("/"),
+        )
+        .build()
+        .map_err(|_| Error::HttpRequestUriInvalid)?;
+
+    struct IncomingResponseBody {
+        incoming: hyper::body::Incoming,
+        timeout: tokio::time::Interval,
+    }
+    impl http_body::Body for IncomingResponseBody {
+        type Data = bytes::Bytes;
+        type Error = Error;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+            match Pin::new(&mut self.as_mut().incoming).poll_frame(cx) {
+                Poll::Ready(None) => Poll::Ready(None),
+                Poll::Ready(Some(Err(err))) => {
+                    let err = if err.is_timeout() {
+                        Error::HttpResponseTimeout
+                    } else {
+                        Error::from(err)
+                    };
+                    Poll::Ready(Some(Err(err)))
+                }
+                Poll::Ready(Some(Ok(frame))) => {
+                    self.timeout.reset();
+                    Poll::Ready(Some(Ok(frame)))
+                }
+                Poll::Pending => {
+                    ready!(self.timeout.poll_tick(cx));
+                    Poll::Ready(Some(Err(Error::ConnectionReadTimeout)))
+                }
+            }
+        }
+        fn is_end_stream(&self) -> bool {
+            self.incoming.is_end_stream()
+        }
+        fn size_hint(&self) -> http_body::SizeHint {
+            self.incoming.size_hint()
+        }
+    }
+
+    let send = async move {
+        let res = tokio::time::timeout(first_byte_timeout, sender.send_request(req))
+            .await
+            .map_err(|_| Error::ConnectionReadTimeout)?
+            .map_err(Error::from)?;
+        let between_bytes_timeout = if between_bytes_timeout == Duration::ZERO {
+            Duration::new(0, 1)
+        } else {
+            between_bytes_timeout
+        };
+        let mut timeout = tokio::time::interval(between_bytes_timeout);
+        timeout.reset();
+        Ok(res.map(|incoming| IncomingResponseBody { incoming, timeout }))
+    };
+    let mut send = pin!(send);
+    let mut conn = Some(conn);
+    let res = poll_fn(|cx| match send.as_mut().poll(cx) {
+        Poll::Ready(Ok(res)) => Poll::Ready(Ok(res)),
+        Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+        Poll::Pending => {
+            let Some(fut) = conn.as_mut() else {
+                return Poll::Pending;
+            };
+            let res = ready!(Pin::new(fut).poll(cx));
+            conn = None;
+            match res {
+                Ok(()) => send.as_mut().poll(cx),
+                Err(err) => Poll::Ready(Err(Error::from(err))),
+            }
+        }
+    })
+    .await?;
+    Ok((res, async move {
+        let Some(conn) = conn.take() else {
+            return Ok(());
+        };
+        if let Err(err) = conn.await {
+            if err.is_timeout() {
+                return Err(Error::HttpResponseTimeout);
+            }
+            return Err(err.into());
+        }
+        Ok(())
+    }))
+}
+
 fn is_global_v4(ip: Ipv4Addr) -> bool {
-    let [a, b, ..] = ip.octets();
+    let [a, b, c, _] = ip.octets();
     !(ip.is_private()
         || ip.is_loopback()
         || ip.is_link_local()
@@ -479,6 +665,12 @@ fn is_global_v4(ip: Ipv4Addr) -> bool {
         || ip.is_multicast()
         // Shared address space / CGNAT (RFC 6598): 100.64.0.0/10
         || (a == 100 && (b & 0b1100_0000) == 64)
+        // IETF protocol assignments (RFC 6890): 192.0.0.0/24
+        || (a == 192 && b == 0 && c == 0)
+        // 6to4 relay anycast (RFC 7526): 192.88.99.0/24
+        || (a == 192 && b == 88 && c == 99)
+        // Benchmarking (RFC 2544): 198.18.0.0/15
+        || (a == 198 && (b == 18 || b == 19))
         // Reserved / future use: 240.0.0.0/4 and 0.0.0.0/8
         || a == 0
         || a >= 240)
@@ -488,14 +680,38 @@ fn is_global_v6(ip: Ipv6Addr) -> bool {
     if let Some(v4) = ip.to_ipv4_mapped() {
         return is_global_v4(v4);
     }
-    let seg0 = ip.segments()[0];
+    let s = ip.segments();
+    // IPv4-translated (::ffff:0:0:0/96) and well-known NAT64 (64:ff9b::/96)
+    if (s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0xffff && s[5] == 0)
+        || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0)
+    {
+        let v4 = Ipv4Addr::from(((u32::from(s[6])) << 16) | u32::from(s[7]));
+        return is_global_v4(v4);
+    }
+    // 6to4 (2002::/16): embedded IPv4 in segments 1..=2
+    if s[0] == 0x2002 {
+        let v4 = Ipv4Addr::from(((u32::from(s[1])) << 16) | u32::from(s[2]));
+        return is_global_v4(v4);
+    }
     !(ip.is_loopback()
         || ip.is_unspecified()
         || ip.is_multicast()
+        // Local-use NAT64 (64:ff9b:1::/48, RFC 8215)
+        || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 1)
+        // Discard-only (100::/64, RFC 6666)
+        || (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0)
+        // Documentation (2001:db8::/32, RFC 3849)
+        || (s[0] == 0x2001 && s[1] == 0x0db8)
+        // Benchmarking (2001:2::/48, RFC 5180)
+        || (s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0)
+        // ORCHID / ORCHIDv2 (2001:10::/28, 2001:20::/28)
+        || (s[0] == 0x2001 && ((s[1] & 0xfff0) == 0x0010 || (s[1] & 0xfff0) == 0x0020))
         // Unique local addresses (fc00::/7)
-        || (seg0 & 0xfe00) == 0xfc00
+        || (s[0] & 0xfe00) == 0xfc00
         // Link-local unicast (fe80::/10)
-        || (seg0 & 0xffc0) == 0xfe80)
+        || (s[0] & 0xffc0) == 0xfe80
+        // Deprecated site-local (fec0::/10)
+        || (s[0] & 0xffc0) == 0xfec0)
 }
 
 fn is_global_ip(ip: IpAddr) -> bool {

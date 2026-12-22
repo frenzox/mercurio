@@ -48,9 +48,6 @@ pub(crate) const PUBLISH_RATE: u32 = 100;
 /// How many messages may wait to go out to the broker.
 const PUBLISH_QUEUE: usize = 256;
 
-/// The listener in-process clients connect through, as plugins see it.
-const LOCAL: &str = "local";
-
 /// Publishes one plugin's messages; shared by its copies and kept across
 /// reloads, with the rate limit.
 pub(crate) struct Publisher {
@@ -113,14 +110,14 @@ impl Publisher {
 
     /// Whether `client` is this publisher's own client, whose messages the
     /// plugin's `on_message` doesn't see. Only an in-process client counts,
-    /// so a network client taking the same id doesn't escape the hook.
+    /// so a network or Unix-socket client taking the same id doesn't escape the hook.
     pub(crate) fn is_own(&self, client: &ClientInfo) -> bool {
         client.client_id == self.client_id
             && client.peer.is_none()
             && client
                 .connection
                 .as_ref()
-                .is_some_and(|connection| &*connection.listener == LOCAL)
+                .is_some_and(|connection| connection.local)
     }
 
     /// Queues `message`, or says why it can't be published.
@@ -354,21 +351,22 @@ mod tests {
         use mercurio_server::plugin::ConnectionInfo;
 
         let publisher = Publisher::new("p", None);
-        let local = |listener: &str| {
+        let make_client = |listener: &str, is_local: bool| {
             let mut client = ClientInfo::new("mercurio-plugin-p", None);
-            client.connection = Some(std::sync::Arc::new(ConnectionInfo::new(
-                listener,
-                ProtocolVersion::V5,
-            )));
+            let mut conn = ConnectionInfo::new(listener, ProtocolVersion::V5);
+            conn.local = is_local;
+            client.connection = Some(std::sync::Arc::new(conn));
             client
         };
-        assert!(publisher.is_own(&local("local")));
-        assert!(!publisher.is_own(&local("/run/mercurio.sock")));
-        let mut network = local("0.0.0.0:1883");
+        assert!(publisher.is_own(&make_client("local", true)));
+        // A Unix socket listener literally named "local" must NOT spoof is_own
+        assert!(!publisher.is_own(&make_client("local", false)));
+        assert!(!publisher.is_own(&make_client("/run/mercurio.sock", false)));
+        let mut network = make_client("0.0.0.0:1883", false);
         network.peer = Some("10.0.0.1:5555".parse().unwrap());
         assert!(!publisher.is_own(&network));
         assert!(!publisher.is_own(&ClientInfo::new("mercurio-plugin-p", None)));
-        let mut other = local("local");
+        let mut other = make_client("local", true);
         other.client_id = "mercurio-plugin-q".into();
         assert!(!publisher.is_own(&other));
     }

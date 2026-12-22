@@ -74,34 +74,60 @@ async fn read_v2<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Option<SocketAd
     if version_command >> 4 != 2 {
         return Err(invalid("unsupported PROXY protocol version"));
     }
-    let mut addresses = vec![0u8; u16::from_be_bytes(length).into()];
-    stream.read_exact(&mut addresses).await?;
-
-    match version_command & 0x0f {
-        // LOCAL connections come from the load balancer itself
-        0 => return Ok(None),
-        1 => {}
-        _ => return Err(invalid("unknown PROXY command")),
+    let command = version_command & 0x0f;
+    if command != 0 && command != 1 {
+        return Err(invalid("unknown PROXY command"));
     }
-    let source = match family >> 4 {
+    let addr_family = family >> 4;
+    if command == 1 && addr_family > 3 {
+        return Err(invalid("unknown PROXY v2 address family"));
+    }
+
+    let total_len = usize::from(u16::from_be_bytes(length));
+    let addr_len = match (command, addr_family) {
+        (1, 1) => 12,
+        (1, 2) => 36,
+        _ => 0,
+    };
+    if total_len < addr_len {
+        return Err(invalid(match addr_family {
+            1 => "truncated IPv4 PROXY v2 header",
+            2 => "truncated IPv6 PROXY v2 header",
+            _ => "truncated PROXY v2 header",
+        }));
+    }
+
+    let mut addr_buf = [0u8; 36];
+    if addr_len > 0 {
+        stream.read_exact(&mut addr_buf[..addr_len]).await?;
+    }
+
+    // Drain any trailing TLVs or LOCAL/UNSPEC/UNIX payload without heap allocation.
+    let mut remaining = total_len - addr_len;
+    let mut scratch = [0u8; 256];
+    while remaining > 0 {
+        let chunk = remaining.min(scratch.len());
+        stream.read_exact(&mut scratch[..chunk]).await?;
+        remaining -= chunk;
+    }
+
+    if command == 0 {
+        // LOCAL connections come from the load balancer itself
+        return Ok(None);
+    }
+    let source = match addr_family {
         0 | 3 => return Ok(None),
         1 => {
-            if addresses.len() < 12 {
-                return Err(invalid("truncated IPv4 PROXY v2 header"));
-            }
-            let ip: [u8; 4] = addresses[..4].try_into().unwrap();
-            let port = u16::from_be_bytes([addresses[8], addresses[9]]);
+            let ip: [u8; 4] = addr_buf[..4].try_into().unwrap();
+            let port = u16::from_be_bytes([addr_buf[8], addr_buf[9]]);
             SocketAddr::new(Ipv4Addr::from(ip).into(), port)
         }
         2 => {
-            if addresses.len() < 36 {
-                return Err(invalid("truncated IPv6 PROXY v2 header"));
-            }
-            let ip: [u8; 16] = addresses[..16].try_into().unwrap();
-            let port = u16::from_be_bytes([addresses[32], addresses[33]]);
+            let ip: [u8; 16] = addr_buf[..16].try_into().unwrap();
+            let port = u16::from_be_bytes([addr_buf[32], addr_buf[33]]);
             SocketAddr::new(Ipv6Addr::from(ip).into(), port)
         }
-        _ => return Err(invalid("unknown PROXY v2 address family")),
+        _ => unreachable!(),
     };
     Ok(Some(source))
 }

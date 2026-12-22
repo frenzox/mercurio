@@ -436,6 +436,11 @@ where
     decode_properties(&mut buffer.take(len), accept)
 }
 
+/// Maximum number of MQTT 5 properties allowed in a single property list.
+/// Prevents memory/CPU amplification from packets packed with thousands of
+/// empty user properties or subscription identifiers.
+pub const MAX_PROPERTIES: usize = 1024;
+
 /// Reads properties until `buffer` is empty, for a list whose length is
 /// already known.
 pub(crate) fn decode_properties<T, F>(buffer: &mut T, mut accept: F) -> crate::Result<()>
@@ -443,7 +448,12 @@ where
     T: Buf,
     F: FnMut(Property) -> crate::Result<()>,
 {
+    let mut count = 0usize;
     while buffer.has_remaining() {
+        count += 1;
+        if count > MAX_PROPERTIES {
+            return Err(ReasonCode::MalformedPacket.into());
+        }
         let property = Property::decode(buffer).map_err(|e| match e {
             Error::PacketIncomplete => ReasonCode::MalformedPacket.into(),
             e => e,

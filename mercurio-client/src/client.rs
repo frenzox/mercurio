@@ -185,18 +185,35 @@ impl MqttClient {
             let mut failure = None;
             let mut next = None;
             for server in crate::redirect::servers(&reference, options.tls.enabled, websocket) {
+                let target_port = server.port.unwrap_or(current_port);
                 if let Some(allowed) = &options.redirect_allowed_hosts {
                     let host = server.host.to_ascii_lowercase();
-                    if !allowed.iter().any(|h| h == &host) {
+                    let standard_port = match (options.tls.enabled, websocket) {
+                        (false, false) => 1883,
+                        (true, false) => 8883,
+                        (false, true) => 80,
+                        (true, true) => 443,
+                    };
+                    let permitted = allowed.iter().any(|entry| {
+                        let (allowed_host, allowed_port) = split_allow_host_port(entry);
+                        if allowed_host != host {
+                            return false;
+                        }
+                        match allowed_port {
+                            Some(port) => target_port == port,
+                            None => target_port == current_port || target_port == standard_port,
+                        }
+                    });
+                    if !permitted {
                         warn!(
-                            "Skipping redirect to host `{}` outside redirect_allow_hosts",
-                            server.host
+                            "Skipping redirect to `{}:{}` outside redirect_allow_hosts",
+                            server.host, target_port
                         );
                         continue;
                     }
                 }
                 let mut attempt = options.clone();
-                attempt.port = server.port.unwrap_or(current_port);
+                attempt.port = target_port;
                 attempt.host = server.host;
                 #[cfg(feature = "websocket")]
                 if let Some(path) = server.path {
@@ -1014,6 +1031,26 @@ impl MqttClient {
         let mut rx = self.event_rx.lock().await;
         rx.recv().await
     }
+}
+
+/// Splits a `redirect_allow_hosts` entry into `(lowercase_host, Option<port>)`,
+/// handling bracketed IPv6 literals (`[::1]:8883`, `[::1]`), bare IPv6 (`::1`),
+/// and `host[:port]`.
+fn split_allow_host_port(entry: &str) -> (&str, Option<u16>) {
+    if let Some(rest) = entry.strip_prefix('[') {
+        if let Some((host, after)) = rest.split_once(']') {
+            let port = after.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
+            return (host, port);
+        }
+    }
+    if let Some((host, port_str)) = entry.rsplit_once(':') {
+        if !host.contains(':') {
+            if let Ok(port) = port_str.parse::<u16>() {
+                return (host, Some(port));
+            }
+        }
+    }
+    (entry.trim_matches(['[', ']']), None)
 }
 
 fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {

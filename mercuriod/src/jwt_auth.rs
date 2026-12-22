@@ -429,12 +429,18 @@ struct Pending {
     username: String,
     expires: SystemTime,
     since: Instant,
+    /// Unix seconds when authentication succeeded, for reconciling
+    /// server-assigned client IDs whose `Connected` event was dropped.
+    logged_in_at: u64,
 }
 
 impl Expiries {
     fn authenticated(&mut self, key: SessionKey, username: &str, expires: SystemTime) {
         let now = Instant::now();
-        self.forget(&key);
+        let logged_in_at = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        self.forget(&key, Some(username));
         if self.pending.len() >= MAX_PENDING {
             self.pending
                 .retain(|pending| now.duration_since(pending.since) < PENDING_FOR);
@@ -447,6 +453,7 @@ impl Expiries {
             username: username.to_string(),
             expires,
             since: now,
+            logged_in_at,
         });
     }
 
@@ -457,9 +464,19 @@ impl Expiries {
 
     /// Drops the pending login of `key`, which logged in again some other
     /// way, so it does not inherit that token's expiry.
-    fn forget(&mut self, key: &SessionKey) {
+    fn forget(&mut self, key: &SessionKey, username: Option<&str>) {
         if !key.client_id.is_empty() {
             self.pending.retain(|pending| pending.key != *key);
+        } else if let Some(user) = username {
+            // Remove the oldest empty-id pending entry for the same mount point
+            // and user so a subsequent non-JWT login doesn't inherit it.
+            if let Some(pos) = self.pending.iter().position(|pending| {
+                pending.key.client_id.is_empty()
+                    && pending.key.mount_point == key.mount_point
+                    && pending.username == user
+            }) {
+                self.pending.remove(pos);
+            }
         }
     }
 
@@ -578,7 +595,10 @@ impl Plugin for JwtAuth {
             let checked = verifier.check_async(credentials.password).await;
             if !matches!(&checked, Checked::Valid { username, .. } if username == credentials.username)
             {
-                self.expiries.lock().unwrap().forget(&session_key(client));
+                self.expiries
+                    .lock()
+                    .unwrap()
+                    .forget(&session_key(client), Some(credentials.username));
             }
             match checked {
                 Checked::NotAToken => Decision::Defer,
@@ -643,9 +663,52 @@ impl Plugin for JwtAuth {
                 return;
             };
             // Connected events can be dropped, so a client that logged in with
-            // the token and is still there is tracked from now on
+            // the token and is still there is tracked from now on.
+            let mut connected_snapshot = None;
             for pending in stale {
                 if pending.key.client_id.is_empty() {
+                    // Server-assigned client id whose Connected event was dropped:
+                    // reconcile against live connected clients matching (mount_point, username).
+                    let clients = match &connected_snapshot {
+                        Some(list) => list,
+                        None => {
+                            let mut all = Vec::new();
+                            let mut query = mercurio_server::admin::ClientQuery::default();
+                            query.connected = Some(true);
+                            loop {
+                                query.paging = mercurio_server::admin::Paging::new(
+                                    query.paging.offset,
+                                    mercurio_server::admin::MAX_PAGE,
+                                )
+                                .expect("a page allowed");
+                                let page = admin.clients(&query).await;
+                                if page.items.is_empty() {
+                                    break;
+                                }
+                                query.paging.offset += page.items.len();
+                                all.extend(page.items);
+                            }
+                            connected_snapshot = Some(all);
+                            connected_snapshot.as_ref().unwrap()
+                        }
+                    };
+                    let mut expiries = self.expiries.lock().unwrap();
+                    let matched = clients.iter().find(|c| {
+                        c.connected
+                            && c.mount_point == pending.key.mount_point
+                            && c.username.as_deref() == Some(pending.username.as_str())
+                            && c.connected_since
+                                .is_some_and(|at| at >= pending.logged_in_at.saturating_sub(2))
+                            && !expiries.live.contains_key(&SessionKey::new(
+                                c.mount_point.clone(),
+                                c.client_id.clone(),
+                            ))
+                    });
+                    if let Some(client) = matched {
+                        let key =
+                            SessionKey::new(client.mount_point.clone(), client.client_id.clone());
+                        expiries.live.insert(key, pending.expires);
+                    }
                     continue;
                 }
                 let Ok(client) = admin.client(&pending.key).await else {
@@ -1331,7 +1394,7 @@ mod tests {
         let start = SystemTime::now();
         let mut expiries = Expiries::default();
         expiries.authenticated(session("c1"), "alice", start + Duration::from_secs(2));
-        expiries.forget(&session("c1"));
+        expiries.forget(&session("c1"), Some("alice"));
         connected(&mut expiries, "c1", "alice");
         assert!(expiries.expired(start + Duration::from_secs(5)).is_empty());
     }
@@ -1419,6 +1482,7 @@ mod tests {
                     username: username.to_string(),
                     expires: SystemTime::now() - Duration::from_secs(1),
                     since: past,
+                    logged_in_at: now(),
                 });
             }
         }
