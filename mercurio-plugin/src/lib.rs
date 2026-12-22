@@ -38,8 +38,15 @@ pub use bindings::mercurio::plugin::types::{
 ///     // ...
 /// }
 /// ```
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Config(Vec<(String, String)>);
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let keys: Vec<&str> = self.0.iter().map(|(k, _)| k.as_str()).collect();
+        f.debug_struct("Config").field("keys", &keys).finish()
+    }
+}
 
 impl Config {
     /// The value of `key`, if set.

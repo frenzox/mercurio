@@ -16,12 +16,23 @@ use mercurio_core::{
 
 use crate::{push_user_property, set_once, Packet, PacketType};
 
-#[derive(Default, PartialEq, Eq, Debug, Clone)]
+#[derive(Default, PartialEq, Eq, Clone)]
 pub struct AuthProperties {
     pub auth_method: Option<AuthenticationMethod>,
     pub auth_data: Option<AuthenticationData>,
     pub reason_string: Option<ReasonString>,
     pub user_property: Option<Vec<UserProperty>>,
+}
+
+impl core::fmt::Debug for AuthProperties {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("AuthProperties")
+            .field("auth_method", &self.auth_method)
+            .field("auth_data", &self.auth_data.as_ref().map(|_| "<redacted>"))
+            .field("reason_string", &self.reason_string)
+            .field("user_property", &self.user_property)
+            .finish()
+    }
 }
 
 impl Encoder for AuthProperties {

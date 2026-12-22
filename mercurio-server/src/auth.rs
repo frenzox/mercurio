@@ -39,6 +39,14 @@ pub struct PlainAuth {
     credentials: Arc<HashMap<String, String>>,
 }
 
+impl std::fmt::Debug for PlainAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlainAuth")
+            .field("users", &self.credentials.len())
+            .finish()
+    }
+}
+
 impl PlainAuth {
     /// Create a new PLAIN authenticator with the given credentials.
     pub fn new(credentials: HashMap<String, String>) -> Self {
@@ -168,6 +176,14 @@ pub struct SimpleCredentialValidator {
     credentials: HashMap<String, String>,
 }
 
+impl std::fmt::Debug for SimpleCredentialValidator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SimpleCredentialValidator")
+            .field("users", &self.credentials.len())
+            .finish()
+    }
+}
+
 impl SimpleCredentialValidator {
     /// Create a new validator with the given credentials.
     pub fn new(credentials: HashMap<String, String>) -> Self {
@@ -255,6 +271,19 @@ impl<S: ?Sized> Clone for ScramAuth<S> {
             decoy_secret: self.decoy_secret,
             require_channel_binding: self.require_channel_binding,
         }
+    }
+}
+
+impl<S: ?Sized> std::fmt::Debug for ScramAuth<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScramAuth")
+            .field("decoy_iterations", &self.decoy_iterations)
+            .field(
+                "decoy_secret",
+                &self.decoy_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field("require_channel_binding", &self.require_channel_binding)
+            .finish_non_exhaustive()
     }
 }
 

@@ -50,7 +50,7 @@ impl Decoder for ConnAckFlags {
     }
 }
 
-#[derive(Clone, Default, Debug, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 /// MQTT 5 only.
 pub struct ConnAckProperties {
     /// Set when the server uses a session expiry other than the one the
@@ -89,6 +89,42 @@ pub struct ConnAckProperties {
     pub server_reference: Option<ServerReference>,
     pub authentication_method: Option<AuthenticationMethod>,
     pub authentication_data: Option<AuthenticationData>,
+}
+
+impl core::fmt::Debug for ConnAckProperties {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ConnAckProperties")
+            .field("session_expiry_interval", &self.session_expiry_interval)
+            .field("receive_maximum", &self.receive_maximum)
+            .field("maximum_qos", &self.maximum_qos)
+            .field("retain_available", &self.retain_available)
+            .field("maximum_packet_size", &self.maximum_packet_size)
+            .field("assigned_client_id", &self.assigned_client_id)
+            .field("topic_alias_max", &self.topic_alias_max)
+            .field("reason_string", &self.reason_string)
+            .field("user_property", &self.user_property)
+            .field(
+                "wildcard_subscription_available",
+                &self.wildcard_subscription_available,
+            )
+            .field(
+                "subscription_identifier_available",
+                &self.subscription_identifier_available,
+            )
+            .field(
+                "shared_subscription_available",
+                &self.shared_subscription_available,
+            )
+            .field("server_keepalive", &self.server_keepalive)
+            .field("response_information", &self.response_information)
+            .field("server_reference", &self.server_reference)
+            .field("authentication_method", &self.authentication_method)
+            .field(
+                "authentication_data",
+                &self.authentication_data.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 impl Encoder for ConnAckProperties {

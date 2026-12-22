@@ -115,7 +115,7 @@ impl Decoder for ConnectFlags {
     }
 }
 
-#[derive(Clone, Default, Debug, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 /// MQTT 5 only.
 pub struct ConnectProperties {
     /// Seconds the session outlives the connection. Absent means 0, the
@@ -140,6 +140,31 @@ pub struct ConnectProperties {
     /// (section 4.12).
     pub authentication_method: Option<AuthenticationMethod>,
     pub authentication_data: Option<AuthenticationData>,
+}
+
+impl core::fmt::Debug for ConnectProperties {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ConnectProperties")
+            .field("session_expiry_interval", &self.session_expiry_interval)
+            .field("receive_maximum", &self.receive_maximum)
+            .field("maximum_packet_size", &self.maximum_packet_size)
+            .field("topic_alias_maximum", &self.topic_alias_maximum)
+            .field(
+                "request_response_information",
+                &self.request_response_information,
+            )
+            .field(
+                "request_problem_information",
+                &self.request_problem_information,
+            )
+            .field("user_property", &self.user_property)
+            .field("authentication_method", &self.authentication_method)
+            .field(
+                "authentication_data",
+                &self.authentication_data.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 impl Encoder for ConnectProperties {
@@ -290,7 +315,7 @@ pub struct Will {
 
 /// The CONNECT payload. Each optional field is on the wire exactly when it
 /// is set here: the Connect Flags are derived from it.
-#[derive(Clone, Default, Debug, Eq, PartialEq)]
+#[derive(Clone, Default, Eq, PartialEq)]
 pub struct ConnectPayload {
     /// May be empty, and the server then assigns one (section 3.1.3.1).
     pub client_id: String,
@@ -299,6 +324,17 @@ pub struct ConnectPayload {
     /// MQTT 3.x doesn't allow a password without a user name
     /// [MQTT-3.1.2-22].
     pub password: Option<Bytes>,
+}
+
+impl core::fmt::Debug for ConnectPayload {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ConnectPayload")
+            .field("client_id", &self.client_id)
+            .field("will", &self.will)
+            .field("user_name", &self.user_name)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 impl ConnectPayload {
