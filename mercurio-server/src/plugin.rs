@@ -150,7 +150,7 @@ impl ClientInfo {
 }
 
 /// The connection a client came in on.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ConnectionInfo {
     /// The listener's address or Unix socket path; `local` for in-process
@@ -171,6 +171,22 @@ pub struct ConnectionInfo {
     pub tls_exporter: Option<[u8; 32]>,
 }
 
+impl std::fmt::Debug for ConnectionInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectionInfo")
+            .field("listener", &self.listener)
+            .field("protocol_version", &self.protocol_version)
+            .field("tls", &self.tls)
+            .field("certificate", &self.certificate)
+            .field("mount_point", &self.mount_point)
+            .field(
+                "tls_exporter",
+                &self.tls_exporter.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
 impl ConnectionInfo {
     pub fn new(listener: impl Into<Arc<str>>, protocol_version: ProtocolVersion) -> Self {
         ConnectionInfo {
@@ -185,11 +201,19 @@ impl ConnectionInfo {
 }
 
 /// The user name and password of a CONNECT.
-#[derive(Debug)]
 #[non_exhaustive]
 pub struct Credentials<'a> {
     pub username: &'a str,
     pub password: &'a [u8],
+}
+
+impl std::fmt::Debug for Credentials<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credentials")
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .finish()
+    }
 }
 
 impl<'a> Credentials<'a> {
@@ -278,7 +302,7 @@ impl Event {
 }
 
 /// Result of an authentication step.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AuthResult {
     /// The client is authenticated, as `username` if the method identifies
@@ -302,6 +326,27 @@ pub enum AuthResult {
         reason: ReasonCode,
         reason_string: Option<String>,
     },
+}
+
+impl std::fmt::Debug for AuthResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AuthResult::Success { username, data } => f
+                .debug_struct("Success")
+                .field("username", username)
+                .field("data", &data.as_ref().map(|_| "<redacted>"))
+                .finish(),
+            AuthResult::Continue(_) => f.debug_tuple("Continue").field(&"<redacted>").finish(),
+            AuthResult::Failed {
+                reason,
+                reason_string,
+            } => f
+                .debug_struct("Failed")
+                .field("reason", reason)
+                .field("reason_string", reason_string)
+                .finish(),
+        }
+    }
 }
 
 impl AuthResult {
