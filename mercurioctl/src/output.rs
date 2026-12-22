@@ -3,7 +3,7 @@
 
 use serde_json::{Map, Value};
 
-use crate::commands::{Request, BROKER_TOPIC};
+use crate::commands::{BROKER_TOPIC, Request};
 
 /// A table column: its heading, and the fields it shows, the first present.
 type Column = (&'static str, &'static [&'static str]);
@@ -110,10 +110,12 @@ pub fn reload_failed(data: &Value) -> bool {
 
 fn listing(data: &Value, key: &str, columns: &[Column], offset: u64) -> String {
     let items = data[key].as_array().map_or(&[][..], Vec::as_slice);
-    let mut rows: Vec<Vec<String>> = vec![columns
-        .iter()
-        .map(|(heading, _)| heading.to_string())
-        .collect()];
+    let mut rows: Vec<Vec<String>> = vec![
+        columns
+            .iter()
+            .map(|(heading, _)| heading.to_string())
+            .collect(),
+    ];
     for item in items {
         rows.push(
             columns
@@ -122,7 +124,7 @@ fn listing(data: &Value, key: &str, columns: &[Column], offset: u64) -> String {
                     let field = fields
                         .iter()
                         .copied()
-                        .find(|field| item.get(field).is_some())
+                        .find(|field| item.get(field).is_some_and(|v| !v.is_null()))
                         .unwrap_or(fields[0]);
                     cell(field, &item[field])
                 })
@@ -130,12 +132,14 @@ fn listing(data: &Value, key: &str, columns: &[Column], offset: u64) -> String {
         );
     }
     let mut out = aligned(&rows, 0);
-    let shown = offset + items.len() as u64;
-    if let Some(total) = data["totalCount"].as_u64().filter(|total| shown < *total) {
-        out.push_str(&format!(
-            "{}-{shown} of {total}; --offset {shown} shows the next ones\n",
-            offset + 1
-        ));
+    let shown = offset.saturating_add(items.len() as u64);
+    if !items.is_empty() {
+        if let Some(total) = data["totalCount"].as_u64().filter(|total| shown < *total) {
+            out.push_str(&format!(
+                "{}-{shown} of {total}; --offset {shown} shows the next ones\n",
+                offset.saturating_add(1)
+            ));
+        }
     }
     out
 }
@@ -289,10 +293,10 @@ fn utc(secs: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
 
     use super::{reload_failed, render, utc};
-    use crate::commands::{Request, BROKER_TOPIC, DYNSEC_TOPIC};
+    use crate::commands::{BROKER_TOPIC, DYNSEC_TOPIC, Request};
 
     fn shown(command: Value, data: Value) -> String {
         let request = Request {
