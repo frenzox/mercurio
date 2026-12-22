@@ -10,7 +10,7 @@ use std::{
 use mercurio_core::{
     qos::QoS,
     reason::ReasonCode,
-    topic::{parse_shared_subscription, validate_subscribe_filter},
+    topic::{parse_shared_subscription, topic_matches_filter, validate_subscribe_filter},
 };
 use mercurio_packets::{
     suback::{SubAckPacket, SubAckPayload},
@@ -29,6 +29,7 @@ use crate::{
     error::Result,
     plugin::{Chain, Event},
     queue::Subscriber,
+    sys::DropCause,
 };
 
 impl Session {
@@ -40,38 +41,181 @@ impl Session {
     }
 
     /// Restore subscriptions by re-subscribing to the broker.
-    /// Called when resuming a persisted session.
+    /// Called when restoring a persisted session at startup (`chain = None`)
+    /// or when resuming a persisted session on connect (`chain = Some(...)`).
+    /// When `chain` is given, every filter is checked against `Access::Subscribe`;
+    /// denied subscriptions are skipped, returned as `Write::RemoveSubscription`
+    /// changes, and any queued messages that no longer match a remaining
+    /// subscription are dropped.
     pub(crate) async fn restore_subscriptions<S: RetainedMessageStore>(
         &mut self,
         subscriptions: Vec<StoredSubscription>,
         broker: &Broker<S>,
-    ) -> Result<()> {
-        let mut session = self.shared.state.lock().await;
+        chain: Option<&Chain>,
+    ) -> Result<Vec<Write>> {
+        let check_acl = chain.filter(|c| !c.is_empty() && !c.is_trusted());
+        let identity = if check_acl.is_some() {
+            Some(self.identity().await)
+        } else {
+            None
+        };
 
-        session.topics = Some(broker.topics());
+        let mut allowed = Vec::with_capacity(subscriptions.len());
+        let mut removed = Vec::new();
         for subscription in subscriptions {
             // Stored by an older version that accepted it, such as one
             // deeper than the level limit
             if let Err(e) = validate_subscribe_filter(&subscription.topic_filter) {
                 warn!(
                     "Dropping stored subscription of `{}` to an invalid filter: {}",
-                    session.client_id, e
+                    self.get_client_id().await,
+                    e
                 );
+                removed.push(Write::RemoveSubscription(subscription.topic_filter));
                 continue;
             }
-            // Retained messages are only sent for a new SUBSCRIBE, not when an
-            // existing subscription is resumed [MQTT-3.3.1-9]
-            broker.subscribe(
-                &subscription.topic_filter,
-                self.shared.subscriber_id,
-                self.subscriber(&subscription),
-            );
-            session
-                .subscriptions
-                .insert(subscription.topic_filter.clone(), subscription);
+            if let (Some(chain), Some(identity)) = (check_acl, identity.as_ref()) {
+                let filter = parse_shared_subscription(&subscription.topic_filter)
+                    .map_or(subscription.topic_filter.as_str(), |(_, filter)| filter);
+                if !chain.may(identity, filter, Access::Subscribe).await {
+                    warn!(
+                        "Dropping revoked stored subscription of `{}` to `{}`",
+                        identity.client_id, subscription.topic_filter
+                    );
+                    removed.push(Write::RemoveSubscription(subscription.topic_filter));
+                    continue;
+                }
+            }
+            allowed.push(subscription);
         }
 
-        Ok(())
+        let remaining_filters = {
+            let mut session = self.shared.state.lock().await;
+            session.topics = Some(broker.topics());
+            for subscription in allowed {
+                // Retained messages are only sent for a new SUBSCRIBE, not when an
+                // existing subscription is resumed [MQTT-3.3.1-9]
+                broker.subscribe(
+                    &subscription.topic_filter,
+                    self.shared.subscriber_id,
+                    self.subscriber(&subscription),
+                );
+                session
+                    .subscriptions
+                    .insert(subscription.topic_filter.clone(), subscription);
+            }
+            if removed.is_empty() {
+                None
+            } else {
+                Some(
+                    session
+                        .subscriptions
+                        .keys()
+                        .map(|f| {
+                            parse_shared_subscription(f)
+                                .map_or(f.as_str(), |(_, filter)| filter)
+                                .to_string()
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            }
+        };
+
+        if let Some(remaining) = remaining_filters {
+            self.shared.queue.retain_matching(
+                |message| {
+                    remaining
+                        .iter()
+                        .any(|filter| topic_matches_filter(&message.topic, filter))
+                },
+                DropCause::NotAuthorized,
+            );
+        }
+
+        Ok(removed)
+    }
+
+    /// Revalidates all existing subscriptions of a resumed or re-authenticated
+    /// session against `chain` (`Access::Subscribe`). Denied filters are removed
+    /// from the session and topic tree, returned as `Write::RemoveSubscription`
+    /// changes, and queued messages that no longer match any remaining
+    /// subscription are dropped.
+    pub(crate) async fn revalidate_subscriptions<S: RetainedMessageStore>(
+        &self,
+        broker: &Broker<S>,
+        chain: &Chain,
+    ) -> Vec<Write> {
+        if chain.is_empty() || chain.is_trusted() {
+            return Vec::new();
+        }
+        let identity = self.identity().await;
+        let filters: Vec<String> = {
+            let session = self.shared.state.lock().await;
+            session.subscriptions.keys().cloned().collect()
+        };
+        if filters.is_empty() {
+            return Vec::new();
+        }
+
+        let mut denied = Vec::new();
+        for topic_filter in filters {
+            let filter = parse_shared_subscription(&topic_filter)
+                .map_or(topic_filter.as_str(), |(_, filter)| filter);
+            if !chain.may(&identity, filter, Access::Subscribe).await {
+                warn!(
+                    "Revoking subscription of `{}` to `{}` on session resume/re-auth",
+                    identity.client_id, topic_filter
+                );
+                denied.push(topic_filter);
+            }
+        }
+        if denied.is_empty() {
+            return Vec::new();
+        }
+
+        let (writes, remaining) = {
+            let mut session = self.shared.state.lock().await;
+            let mut writes = Vec::with_capacity(denied.len());
+            for topic_filter in denied {
+                if session.subscriptions.remove(&topic_filter).is_some() {
+                    broker.unsubscribe(&topic_filter, self.shared.subscriber_id);
+                    writes.push(Write::RemoveSubscription(topic_filter));
+                }
+            }
+            let remaining: Vec<String> = session
+                .subscriptions
+                .keys()
+                .map(|f| {
+                    parse_shared_subscription(f)
+                        .map_or(f.as_str(), |(_, filter)| filter)
+                        .to_string()
+                })
+                .collect();
+            (writes, remaining)
+        };
+
+        if !writes.is_empty() {
+            self.shared.queue.retain_matching(
+                |message| {
+                    remaining
+                        .iter()
+                        .any(|filter| topic_matches_filter(&message.topic, filter))
+                },
+                DropCause::NotAuthorized,
+            );
+        }
+
+        writes
+    }
+
+    /// Whether `topic` matches at least one active subscription of this session.
+    pub(crate) async fn matches_any_subscription(&self, topic: &str) -> bool {
+        let session = self.shared.state.lock().await;
+        session.subscriptions.keys().any(|topic_filter| {
+            let filter = parse_shared_subscription(topic_filter)
+                .map_or(topic_filter.as_str(), |(_, filter)| filter);
+            topic_matches_filter(topic, filter)
+        })
     }
 
     pub(super) async fn handle_subscribe<S: RetainedMessageStore>(

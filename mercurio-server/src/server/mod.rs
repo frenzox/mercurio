@@ -730,7 +730,7 @@ fn describe(packet: &ControlPacket) -> String {
     }
 }
 
-async fn login_permit() -> Option<tokio::sync::SemaphorePermit<'static>> {
+pub(crate) async fn login_permit() -> Option<tokio::sync::SemaphorePermit<'static>> {
     static CHECKS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
     let checks = CHECKS.get_or_init(|| {
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
@@ -1188,6 +1188,7 @@ impl<St: MqttStore + 'static> Server<St> {
         for (key, will, due) in restored_wills {
             let broker = server.broker.clone();
             let session_manager = session_manager.clone();
+            let chain = server.chain.clone();
             let max_retained = server.limits.max_retained_messages;
             tasks.spawn(async move {
                 time::sleep(due).await;
@@ -1196,7 +1197,17 @@ impl<St: MqttStore + 'static> Server<St> {
                         Some(entry) => entry.session.owner().await.username,
                         None => None,
                     };
-                    publish_will(&broker, will, &key, owner_username, max_retained).await;
+                    let identity = ClientInfo::new(key.client_id.clone(), owner_username.clone());
+                    publish_will(
+                        &broker,
+                        &chain,
+                        &identity,
+                        will,
+                        &key,
+                        owner_username,
+                        max_retained,
+                    )
+                    .await;
                     session_manager.restored_will_published(&key).await;
                 }
             });
@@ -1924,29 +1935,59 @@ where
             ))
             .await?;
 
-            // Restore subscriptions if resuming a persisted session
+            // Restore subscriptions if resuming a persisted session, and
+            // revalidate all subscriptions against current Subscribe ACLs.
             if !start_result.subscriptions_to_restore.is_empty() {
-                Box::pin(
-                    session
-                        .restore_subscriptions(start_result.subscriptions_to_restore, &self.broker),
-                )
+                let removed = Box::pin(session.restore_subscriptions(
+                    start_result.subscriptions_to_restore,
+                    &self.broker,
+                    Some(&self.chain),
+                ))
                 .await?;
+                if !removed.is_empty() {
+                    self.session_manager.save_changes(&key, removed).await;
+                }
+            } else if start_result.resume {
+                let removed =
+                    Box::pin(session.revalidate_subscriptions(&self.broker, &self.chain)).await;
+                if !removed.is_empty() {
+                    self.session_manager.save_changes(&key, removed).await;
+                }
             }
 
-            // Resend whatever the client hadn't acknowledged when it left
+            // Resend whatever the client hadn't acknowledged when it left,
+            // rechecking subscription state and Read ACL on PUBLISH packets.
             session
                 .restore_inflight(start_result.inflight_to_retry)
                 .await;
             let resend = session.pending_retransmissions().await;
-            self.session_manager
-                .save_changes(&key, resend.dropped.into_iter().map(Write::RemoveInflight))
-                .await;
+            let mut dropped_inflight = resend.dropped;
             for packet in resend.packets {
+                if !self.retransmit_authorized(&session, &packet).await {
+                    if let ControlPacket::Publish(publish) = &packet {
+                        if let Some(packet_id) = publish.packet_id {
+                            session
+                                .give_up(crate::session::Held::Unacknowledged(packet_id))
+                                .await;
+                            session.count_drop(DropCause::NotAuthorized);
+                            dropped_inflight.push(packet_id);
+                        }
+                    }
+                    continue;
+                }
                 let is_publish = matches!(packet, ControlPacket::Publish(_));
                 Box::pin(self.connection.write_packet(packet)).await?;
                 if is_publish {
                     Stats::add(&self.stats.messages_sent);
                 }
+            }
+            if !dropped_inflight.is_empty() {
+                self.session_manager
+                    .save_changes(
+                        &key,
+                        dropped_inflight.into_iter().map(Write::RemoveInflight),
+                    )
+                    .await;
             }
 
             let _connected = ConnectedGuard::new(Arc::clone(&self.stats));
@@ -2031,8 +2072,10 @@ where
             let generation = lease.generation;
             let broker = self.broker.clone();
             let session_manager = self.session_manager.clone();
+            let chain = self.chain.clone();
             let will_session = session.clone();
             let will_key = key.clone();
+            let identity = session.identity().await;
             let owner_username = session.owner().await.username;
             let max_retained = self.limits.max_retained_messages;
             let pending = will.clone();
@@ -2044,7 +2087,16 @@ where
                         return;
                     }
                 }
-                publish_will(&broker, will, &will_key, owner_username, max_retained).await;
+                publish_will(
+                    &broker,
+                    &chain,
+                    &identity,
+                    will,
+                    &will_key,
+                    owner_username,
+                    max_retained,
+                )
+                .await;
                 session_manager
                     .delete_will_if_generation(&will_key, generation)
                     .await;
@@ -2377,6 +2429,18 @@ where
                         ControlPacket::Publish(p) => p.packet_id,
                         _ => None,
                     };
+                    if !self.retransmit_authorized(&session, &packet).await {
+                        if let Some(packet_id) = packet_id {
+                            session
+                                .give_up(crate::session::Held::Unacknowledged(packet_id))
+                                .await;
+                            session.count_drop(DropCause::NotAuthorized);
+                            self.session_manager
+                                .save_changes(&key, [Write::RemoveInflight(packet_id)])
+                                .await;
+                        }
+                        continue;
+                    }
                     let is_publish = matches!(packet, ControlPacket::Publish(_));
                     if let Some(write) = self.connection.try_write_packet(packet) {
                         Box::pin(write).await?;
@@ -2555,6 +2619,25 @@ where
         Ok(Flow::PacketHandled)
     }
 
+    /// Whether a retransmitted packet is still authorized for `session`.
+    /// Only PUBLISH packets are checked; PUBREL finishes an already-delivered
+    /// QoS 2 handshake.
+    async fn retransmit_authorized(&self, session: &Session, packet: &ControlPacket) -> bool {
+        let ControlPacket::Publish(publish) = packet else {
+            return true;
+        };
+        if self.chain.is_empty() || self.chain.is_trusted() {
+            return true;
+        }
+        if !session.matches_any_subscription(&publish.topic_name).await {
+            return false;
+        }
+        let identity = session.identity().await;
+        self.chain
+            .may(&identity, &publish.topic_name, Access::Read)
+            .await
+    }
+
     /// Sends a message the session queued for the client, at `journaled`
     /// in the queue's journal if it is stored there.
     async fn send_outgoing(
@@ -2682,6 +2765,63 @@ where
                         }
                         return Ok(Flow::Close);
                     }
+                    Some(ControlPacket::Auth(auth_packet)) => {
+                        let outcome = session
+                            .handle_auth(
+                                auth_packet,
+                                &self.chain,
+                                self.limits.connect_timeout,
+                                self.use_username_as_clientid,
+                            )
+                            .await?;
+                        match outcome {
+                            crate::session::ReauthOutcome::AuthFailed(reason) => {
+                                self.login_failed().await;
+                                return Err(reason.into());
+                            }
+                            crate::session::ReauthOutcome::Continue(res) => {
+                                debug!("Sending {} to client {}", describe(&res), key);
+                                self.connection.write_packet(res).await?;
+                                return Ok(Flow::PacketHandled);
+                            }
+                            crate::session::ReauthOutcome::Success {
+                                response,
+                                owner_changed,
+                            } => {
+                                if let Some(owner) = owner_changed {
+                                    self.session_manager
+                                        .update_owner(key, session.generation(), owner)
+                                        .await;
+                                }
+                                // A re-authentication may land on a banned user name; the
+                                // ban is in force before addBan walks the connected clients,
+                                // so checking after the user is set covers both orders.
+                                let identity = session.identity().await;
+                                if self.banned(&identity.client_id, identity.username.as_deref()) {
+                                    warn!(
+                                        "Client `{}` re-authenticated as a banned user, closing",
+                                        identity.client_id
+                                    );
+                                    let close = Close::Admin {
+                                        reason: ReasonCode::AdministrativeAction,
+                                        send_will: false,
+                                    };
+                                    return self
+                                        .close_for(&session, key, protocol_version, close)
+                                        .await;
+                                }
+                                let removed = session
+                                    .revalidate_subscriptions(&self.broker, &self.chain)
+                                    .await;
+                                if !removed.is_empty() {
+                                    self.session_manager.save_changes(key, removed).await;
+                                }
+                                debug!("Sending {} to client {}", describe(&response), key);
+                                self.connection.write_packet(response).await?;
+                                return Ok(Flow::PacketHandled);
+                            }
+                        }
+                    }
                     Some(packet) => packet,
                 };
 
@@ -2691,25 +2831,6 @@ where
 
                 let changes = session.take_changes().await;
                 self.session_manager.save_changes(key, changes).await;
-
-                // A re-authentication may land on a banned user name; the
-                // ban is in force before addBan walks the connected clients,
-                // so checking after the user is set covers both orders
-                if matches!(&maybe_res, Some(ControlPacket::Auth(a)) if a.reason == ReasonCode::Success)
-                {
-                    let identity = session.identity().await;
-                    if self.banned(&identity.client_id, identity.username.as_deref()) {
-                        warn!(
-                            "Client `{}` re-authenticated as a banned user, closing",
-                            identity.client_id
-                        );
-                        let close = Close::Admin {
-                            reason: ReasonCode::AdministrativeAction,
-                            send_will: false,
-                        };
-                        return self.close_for(&session, key, protocol_version, close).await;
-                    }
-                }
 
                 if let Some(res) = maybe_res {
                     debug!("Sending {} to client {}", describe(&res), key);
@@ -2879,11 +3000,26 @@ fn fitting(text: String, client_maximum_packet_size: Option<u32>) -> Option<Reas
 
 async fn publish_will<St: MqttStore>(
     broker: &Broker<St>,
+    chain: &Chain,
+    identity: &ClientInfo,
     will: WillMessage,
     key: &SessionKey,
     owner_username: Option<String>,
     max_retained: Option<usize>,
 ) {
+    if !chain.is_empty() && !chain.is_trusted() {
+        let allowed = match crate::plugin::is_control(&will.topic) {
+            true => chain.may_control(identity, &will.topic).await,
+            false => chain.may(identity, &will.topic, Access::Write).await,
+        };
+        if !allowed {
+            warn!(
+                "Will message for client {} on `{}` denied by authorization, dropping",
+                key, will.topic
+            );
+            return;
+        }
+    }
     info!(
         "Publishing will message for client {} on topic `{}`",
         key, will.topic
