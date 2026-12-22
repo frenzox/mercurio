@@ -28,6 +28,8 @@ pub(crate) struct Broker<S: RetainedMessageStore> {
     subscriptions: TopicTree<Subscriber>,
     /// Storage backend for retained messages, `$SYS` ones in memory
     storage: Arc<SysOverlay<S>>,
+    /// Serializes retained-message quota check-and-store operations
+    retained_lock: Arc<tokio::sync::Mutex<()>>,
     stats: Arc<Stats>,
     share_strategy: ShareStrategy,
     share_redelivery: ShareRedelivery,
@@ -38,6 +40,7 @@ impl<S: RetainedMessageStore> Clone for Broker<S> {
         Broker {
             subscriptions: self.subscriptions.clone(),
             storage: Arc::clone(&self.storage),
+            retained_lock: Arc::clone(&self.retained_lock),
             stats: Arc::clone(&self.stats),
             share_strategy: self.share_strategy,
             share_redelivery: self.share_redelivery,
@@ -122,6 +125,7 @@ impl<S: RetainedMessageStore> Broker<S> {
         Broker {
             subscriptions: TopicTree::new(),
             storage: Arc::new(SysOverlay::new(storage)),
+            retained_lock: Arc::new(tokio::sync::Mutex::new(())),
             stats: Default::default(),
             share_strategy: ShareStrategy::default(),
             share_redelivery: ShareRedelivery::default(),
@@ -286,9 +290,32 @@ impl<S: RetainedMessageStore> Broker<S> {
         message: Message,
         publisher: Option<Publisher>,
     ) -> Result<usize> {
+        Ok(self
+            .publish_with_retained_limit(topic, message, publisher, None, false)
+            .await?
+            .unwrap_or(0))
+    }
+
+    /// Publishes a message while atomically enforcing `max_retained` under
+    /// `retained_lock`.
+    ///
+    /// - When `drop_retain_if_full` is `false`, returns `Ok(None)` without
+    ///   publishing if storing a new retained topic would exceed `max_retained`.
+    /// - When `drop_retain_if_full` is `true` (used for will publication), clears
+    ///   `retain` and publishes non-retained if the limit is reached or if checking
+    ///   the retained store fails.
+    pub(crate) async fn publish_with_retained_limit(
+        &self,
+        topic: &str,
+        mut message: Message,
+        publisher: Option<Publisher>,
+        max_retained: Option<usize>,
+        drop_retain_if_full: bool,
+    ) -> Result<Option<usize>> {
         let origin = publisher.map(|p| p.session);
-        // Handle retained message storage
+        // Handle retained message storage atomically against max_retained
         if message.retain {
+            let _guard = self.retained_lock.lock().await;
             if message.payload.as_ref().is_none_or(|p| p.is_empty()) {
                 // Empty payload clears the retained message
                 self.storage
@@ -296,13 +323,45 @@ impl<S: RetainedMessageStore> Broker<S> {
                     .await
                     .map_err(Error::from)?;
             } else {
-                // Store the retained message (with retain flag set to false for storage)
-                let mut retained_msg = message.clone();
-                retained_msg.retain = false;
-                self.storage
-                    .store_retained(topic, Some(retained_msg))
-                    .await
-                    .map_err(Error::from)?;
+                let mut allow_retain = true;
+                if let Some(max) = max_retained {
+                    match self.retained_full(topic, max).await {
+                        Ok(true) => {
+                            if drop_retain_if_full {
+                                warn!(
+                                    "Retained message limit ({}) reached; publishing on `{}` without retain",
+                                    max, topic
+                                );
+                                message.retain = false;
+                                allow_retain = false;
+                            } else {
+                                return Ok(None);
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            if drop_retain_if_full {
+                                warn!(
+                                    "Failed to check retained message limit on `{}`: {}; publishing without retain",
+                                    topic, e
+                                );
+                                message.retain = false;
+                                allow_retain = false;
+                            } else {
+                                return Err(e);
+                            }
+                        }
+                    }
+                }
+                if allow_retain {
+                    // Store the retained message (with retain flag set to false for storage)
+                    let mut retained_msg = message.clone();
+                    retained_msg.retain = false;
+                    self.storage
+                        .store_retained(topic, Some(retained_msg))
+                        .await
+                        .map_err(Error::from)?;
+                }
             }
         }
 
@@ -324,7 +383,7 @@ impl<S: RetainedMessageStore> Broker<S> {
         for subscriptions in by_session.values() {
             Subscriber::deliver(subscriptions, message.clone(), origin);
         }
-        Ok(matches.len())
+        Ok(Some(matches.len()))
     }
 
     /// Delivers a message only to the session `session_id`, through its

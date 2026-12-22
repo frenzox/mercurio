@@ -377,9 +377,9 @@ struct ScramExchange<S: ?Sized> {
 enum ScramState {
     Start,
     AwaitingProof {
-        awaiting: AwaitingProof,
+        awaiting: Box<AwaitingProof>,
         username: String,
-        known: bool,
+        credentials: Option<Box<StoredCredentials>>,
     },
     Done,
 }
@@ -392,7 +392,7 @@ impl<S: ScramCredentialStore + ?Sized> AuthExchange for ScramExchange<S> {
                 ScramState::AwaitingProof {
                     awaiting,
                     username,
-                    known,
+                    credentials,
                 } => {
                     let Some(data) = data else {
                         return AuthResult::Failed {
@@ -401,10 +401,21 @@ impl<S: ScramCredentialStore + ?Sized> AuthExchange for ScramExchange<S> {
                         };
                     };
                     match awaiting.verify(data) {
-                        Ok(server_final) if known => AuthResult::Success {
-                            username: Some(username),
-                            data: Some(Bytes::from(server_final)),
-                        },
+                        Ok(server_final) if credentials.is_some() => {
+                            // Recheck the store so password rotation, disabling,
+                            // deletion, or client-id rebinding during the staged
+                            // exchange cannot still succeed with stale credentials.
+                            let current =
+                                self.store.scram_credentials(&self.client, &username).await;
+                            if current.as_ref() == credentials.as_deref() {
+                                AuthResult::Success {
+                                    username: Some(username),
+                                    data: Some(Bytes::from(server_final)),
+                                }
+                            } else {
+                                scram_failure(&ServerError::InvalidProof)
+                            }
+                        }
                         // An unknown user fails as a wrong password does,
                         // reason string included
                         Ok(_) | Err(ServerError::InvalidProof) => {
@@ -450,8 +461,7 @@ impl<S: ScramCredentialStore + ?Sized> ScramExchange<S> {
         }
         let username = first.username().to_string();
         let stored = self.store.scram_credentials(&self.client, &username).await;
-        let known = stored.is_some();
-        let credentials = stored.unwrap_or_else(|| {
+        let credentials = stored.clone().unwrap_or_else(|| {
             let secret = self
                 .decoy_secret
                 .as_ref()
@@ -461,9 +471,9 @@ impl<S: ScramCredentialStore + ?Sized> ScramExchange<S> {
         match first.respond(&credentials, exporter.as_ref()) {
             Ok((server_first, awaiting)) => {
                 self.state = ScramState::AwaitingProof {
-                    awaiting,
+                    awaiting: Box::new(awaiting),
                     username,
-                    known,
+                    credentials: stored.map(Box::new),
                 };
                 AuthResult::Continue(Bytes::from(server_first))
             }
@@ -866,6 +876,47 @@ mod tests {
         assert_eq!(
             exchange.step(Some(&last)).await,
             AuthResult::failed(ReasonCode::ProtocolError)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_scram_rejects_proof_when_credentials_rotate_mid_exchange() {
+        struct MutableStore(std::sync::Mutex<Option<StoredCredentials>>);
+        impl ScramCredentialStore for MutableStore {
+            fn scram_credentials<'a>(
+                &'a self,
+                _: &'a ClientInfo,
+                username: &'a str,
+            ) -> BoxFuture<'a, Option<StoredCredentials>> {
+                let creds = if username == "user" {
+                    self.0.lock().unwrap().clone()
+                } else {
+                    None
+                };
+                Box::pin(ready(creds))
+            }
+        }
+        let initial = StoredCredentials::derive("pencil", &[1u8; 16], 4096);
+        let store = Arc::new(MutableStore(std::sync::Mutex::new(Some(initial))));
+        let auth = ScramAuth::new(Arc::clone(&store));
+        let mut scram_client = mercurio_scram::ScramClient::new("user", "pencil");
+        let mut exchange = auth.begin_auth(&self::client(), "SCRAM-SHA-256").unwrap();
+
+        let first = data(scram_client.start().unwrap());
+        let AuthResult::Continue(server_first) = exchange.step(Some(&first)).await else {
+            panic!("expected server-first");
+        };
+
+        // Rotate password before client submits proof
+        *store.0.lock().unwrap() = Some(StoredCredentials::derive("new-pencil", &[2u8; 16], 4096));
+
+        let last = data(scram_client.respond(&server_first).unwrap());
+        assert_eq!(
+            exchange.step(Some(&last)).await,
+            failed(
+                ReasonCode::BadUserNameOrPassword,
+                "wrong user name or password"
+            )
         );
     }
 

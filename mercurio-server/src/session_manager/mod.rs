@@ -75,8 +75,9 @@ struct Shared {
     /// subscriptions and in-flight messages in storage, as others' are
     /// discarded when the connection ends.
     persistent: std::sync::Mutex<HashSet<SessionKey>>,
-    /// Client ids in-process clients are connected with
-    local: std::sync::Mutex<HashSet<SessionKey>>,
+    /// Client ids in-process clients are connected with, reference-counted
+    /// so a local takeover doesn't drop protection when the old connection exits.
+    local: std::sync::Mutex<HashMap<SessionKey, usize>>,
     /// Sessions ended by their expiry
     expired: std::sync::atomic::AtomicU64,
     /// Who hears about expired sessions, which belong to no connection
@@ -261,11 +262,44 @@ impl Drop for Reservation {
     }
 }
 
+/// A local in-process client-id reservation, released automatically if
+/// `start_session` fails before handing ownership to the connection handler.
+struct LocalReservation {
+    shared: Arc<Shared>,
+    key: SessionKey,
+    armed: bool,
+}
+
+impl Drop for LocalReservation {
+    fn drop(&mut self) {
+        if self.armed {
+            release_local(&self.shared.local, &self.key);
+        }
+    }
+}
+
+fn hold_local(local: &std::sync::Mutex<HashMap<SessionKey, usize>>, key: &SessionKey) {
+    *local.lock().unwrap().entry(key.clone()).or_insert(0) += 1;
+}
+
+fn release_local(local: &std::sync::Mutex<HashMap<SessionKey, usize>>, key: &SessionKey) {
+    let mut map = local.lock().unwrap();
+    if let Some(count) = map.get_mut(key) {
+        if *count <= 1 {
+            map.remove(key);
+        } else {
+            *count -= 1;
+        }
+    }
+}
+
 /// How `acquire_client_id` ended.
 enum Acquired<S: BatchStore + 'static> {
-    Lease(Claim<S>),
+    Lease(Box<Claim<S>>, Option<LocalReservation>),
     /// The id belongs to the session of this other owner
     OwnedBy(SessionOwner),
+    /// The id is held by an in-process client
+    HeldLocally,
     /// The connection using the id didn't let go of it in time
     Busy,
     /// Too many connections were checking their client id already
@@ -278,6 +312,8 @@ pub(crate) enum StartError {
     /// The client id belongs to the session of another owner, which is left
     /// as it was. Hands the CONNECT back to refuse it.
     OwnedByAnother(Box<ConnectPacket>),
+    /// The client id belongs to an in-process client. Hands the CONNECT back.
+    HeldLocally(Box<ConnectPacket>),
     /// The connection using the client id didn't let go of it in time
     Busy,
     /// Too many connections were checking their client id at once
@@ -566,6 +602,7 @@ impl<S: BatchStore + 'static> SessionManager<S> {
         mut connect_packet: ConnectPacket,
         owner: SessionOwner,
         expiry: Option<Duration>,
+        local: bool,
     ) -> std::result::Result<SessionStartResult, StartError> {
         // Clients without an identifier each get a unique one, so they never
         // share a session entry
@@ -591,14 +628,18 @@ impl<S: BatchStore + 'static> SessionManager<S> {
             );
             return Err(StartError::SetAside);
         }
-        let mut claim = match self
-            .acquire_client_id(&key, &owner)
+        let (mut claim, mut local_reservation) = match self
+            .acquire_client_id(&key, &owner, local)
             .await
             .map_err(storage_error)?
         {
-            Acquired::Lease(claim) => claim,
+            Acquired::Lease(claim, local_reservation) => (*claim, local_reservation),
             Acquired::Busy => return Err(StartError::Busy),
             Acquired::Crowded => return Err(StartError::Crowded),
+            Acquired::HeldLocally => {
+                warn!("Client id {} belongs to an in-process client", key);
+                return Err(StartError::HeldLocally(Box::new(connect_packet)));
+            }
             Acquired::OwnedBy(holder) => {
                 warn!(
                     "Client {} belongs to {}, refusing a connection from {}",
@@ -754,6 +795,10 @@ impl<S: BatchStore + 'static> SessionManager<S> {
             superseded.drop_pending_will().await;
         }
 
+        if let Some(ref mut local_res) = local_reservation {
+            local_res.armed = false;
+        }
+
         Ok(SessionStartResult {
             session,
             resume,
@@ -772,7 +817,8 @@ impl<S: BatchStore + 'static> SessionManager<S> {
         owner: SessionOwner,
     ) -> std::result::Result<SessionStartResult, StartError> {
         let expiry = session_expiry(&connect_packet);
-        self.start_session(connect_packet, owner, expiry).await
+        self.start_session(connect_packet, owner, expiry, false)
+            .await
     }
 
     /// Counts the session of `key` among those outliving their
@@ -850,6 +896,7 @@ impl<S: BatchStore + 'static> SessionManager<S> {
         &self,
         key: &SessionKey,
         owner: &SessionOwner,
+        local: bool,
     ) -> mercurio_storage::Result<Acquired<S>> {
         let Some(admission) = self.admit(key).await else {
             warn!(
@@ -860,25 +907,39 @@ impl<S: BatchStore + 'static> SessionManager<S> {
         };
         let admitted = admission.lock().lock().await;
         let checked = async {
+            if !local && self.is_held_locally(key) {
+                return Ok(Err(None));
+            }
             if let Some(holder) = self.holder(key).await? {
                 if holder.username != owner.username {
-                    return Ok(Err(holder));
+                    return Ok(Err(Some(holder)));
                 }
             }
+            let local_reservation = if local {
+                hold_local(&self.shared.local, key);
+                Some(LocalReservation {
+                    shared: Arc::clone(&self.shared),
+                    key: key.clone(),
+                    armed: true,
+                })
+            } else {
+                None
+            };
             let mut manager = self.shared.state.lock().await;
             let claim = self.claim(&mut manager, key, Close::TakenOver, Some(owner.clone()));
-            mercurio_storage::Result::Ok(Ok(claim))
+            mercurio_storage::Result::Ok(Ok((claim, local_reservation)))
         }
         .await;
         drop(admitted);
         admission.leave().await;
-        let (claim, lease, _) = match checked? {
+        let ((claim, lease, _), local_reservation) = match checked? {
             Ok(claimed) => claimed,
-            Err(holder) => return Ok(Acquired::OwnedBy(holder)),
+            Err(None) => return Ok(Acquired::HeldLocally),
+            Err(Some(holder)) => return Ok(Acquired::OwnedBy(holder)),
         };
         Ok(
             match self.wait_for_lease(claim, lease, self.takeover_wait).await {
-                Some(claim) => Acquired::Lease(claim),
+                Some(claim) => Acquired::Lease(Box::new(claim), local_reservation),
                 None => Acquired::Busy,
             },
         )
@@ -1205,13 +1266,6 @@ impl<S: BatchStore + 'static> SessionManager<S> {
             .close
             .send_modify(|pending| merge_close(pending, close));
         true
-    }
-
-    /// Asks the connection holding `lease` to close, unless a newer one took
-    /// its client id since.
-    pub(crate) async fn close_own(&self, lease: &ConnectionLease, close: Close) {
-        self.close_generation(&lease.key, lease.generation, close)
-            .await;
     }
 
     /// Removes the session of `key` with everything stored for it,
@@ -1664,17 +1718,13 @@ impl<S: BatchStore + 'static> SessionManager<S> {
         self.hand_back(key, session, false).await;
     }
 
-    pub(crate) fn hold_locally(&self, key: &SessionKey) {
-        self.shared.local.lock().unwrap().insert(key.clone());
-    }
-
     pub(crate) fn release_locally(&self, key: &SessionKey) {
-        self.shared.local.lock().unwrap().remove(key);
+        release_local(&self.shared.local, key);
     }
 
     /// Whether an in-process client is connected with `key`.
     pub(crate) fn is_held_locally(&self, key: &SessionKey) -> bool {
-        self.shared.local.lock().unwrap().contains(key)
+        self.shared.local.lock().unwrap().contains_key(key)
     }
 
     fn is_persistent(&self, key: &SessionKey) -> bool {
