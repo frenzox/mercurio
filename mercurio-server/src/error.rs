@@ -41,7 +41,7 @@ pub enum TlsError {
     ReadCertificates {
         path: String,
         #[source]
-        source: rustls::pki_types::pem::Error,
+        source: Box<dyn std::error::Error + Send + Sync>,
     },
     #[error("No certificates found in '{path}'")]
     NoCertificates { path: String },
@@ -49,7 +49,7 @@ pub enum TlsError {
     ReadRevocationLists {
         path: String,
         #[source]
-        source: rustls::pki_types::pem::Error,
+        source: Box<dyn std::error::Error + Send + Sync>,
     },
     #[error("No certificate revocation lists found in '{path}'")]
     NoRevocationLists { path: String },
@@ -57,16 +57,16 @@ pub enum TlsError {
     ReadKey {
         path: String,
         #[source]
-        source: rustls::pki_types::pem::Error,
+        source: Box<dyn std::error::Error + Send + Sync>,
     },
     #[error("Unsupported TLS versions: {0}")]
-    Versions(#[source] rustls::Error),
+    Versions(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("Failed to add CA cert: {0}")]
-    CaCertificate(#[source] rustls::Error),
+    CaCertificate(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("Failed to build client verifier: {0}")]
-    ClientVerifier(#[source] rustls::server::VerifierBuilderError),
+    ClientVerifier(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("Failed to configure TLS: {0}")]
-    Configure(#[source] rustls::Error),
+    Configure(#[source] Box<dyn std::error::Error + Send + Sync>),
     /// [`Tls::reload`](crate::tls::Tls::reload) of a configuration built
     /// with [`Tls::from_rustls`](crate::tls::Tls::from_rustls)
     #[error("the TLS configuration was not read from files")]
