@@ -29,8 +29,9 @@ use crate::Authenticator;
 pub struct ScramSha256 {
     client: ScramClient,
     bind: bool,
-    /// The connection's tls-exporter data, when binding
-    tls_exporter: Option<[u8; 32]>,
+    /// The connection's tls-exporter data, when binding (redacted in Debug
+    /// and zeroized on drop by `ClientBinding`)
+    tls_exporter: Option<ClientBinding>,
 }
 
 impl ScramSha256 {
@@ -58,13 +59,13 @@ impl Authenticator for ScramSha256 {
     }
 
     fn channel(&mut self, tls_exporter: Option<[u8; 32]>) {
-        self.tls_exporter = tls_exporter;
+        self.tls_exporter = tls_exporter.map(ClientBinding::TlsExporter);
     }
 
     fn start(&mut self) -> Result<Option<Bytes>, String> {
-        let binding = match (self.bind, self.tls_exporter) {
+        let binding = match (self.bind, &self.tls_exporter) {
             (false, _) => ClientBinding::Unsupported,
-            (true, Some(exporter)) => ClientBinding::TlsExporter(exporter),
+            (true, Some(exporter)) => exporter.clone(),
             (true, None) => return Err("channel binding needs a TLS 1.3 connection".into()),
         };
         self.client.set_binding(binding);
