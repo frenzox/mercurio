@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.3](https://github.com/frenzox/mercurio/compare/mercuriod-v0.5.2...mercuriod-v0.5.3) - 2026-12-22
+
+### Fixed
+
+- *(mercuriod)* fix include_dir array merging, plugin names, URL redaction, and sample config
+- *(mercuriod)* harden admin socket guards, offload reloads, and clean up shutdown
+- *(mercuriod)* harden JWT JWKS/expiries, credential hashing, and dynamic security
+- *(mercuriod)* clear stale bridge ack tokens, hash 3.1.1 echoes, and harden routing
+- *(mercuriod)* unify WASM call deadline, cap guest returns, and validate plugin limits
+- *(mercuriod)* enforce HTTP scheme and block non-global DNS in WASM allow_http
+- *(mercuriod)* disable redirects and reject 3xx in HTTP auth
+
+### Other
+
+- *(deps)* bump the cargo group and adapt to the new APIs
+- format workspace with rustfmt
+
 ## [0.5.2](https://github.com/frenzox/mercurio/compare/mercuriod-v0.5.1...mercuriod-v0.5.2) - 2026-11-30
 
 ### Other

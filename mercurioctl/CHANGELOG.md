@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.3](https://github.com/frenzox/mercurio/compare/mercurioctl-v0.2.2...mercurioctl-v0.2.3) - 2026-12-22
+
+### Fixed
+
+- *(mercurioctl)* separate connect timeout, redact Debug passwords, and harden CLI and output
+
+### Other
+
+- format workspace with rustfmt
+
 ## [0.2.2](https://github.com/frenzox/mercurio/compare/mercurioctl-v0.2.1...mercurioctl-v0.2.2) - 2026-11-30
 
 ### Other

@@ -1422,7 +1422,7 @@ dependencies = [
 
 [[package]]
 name = "mercurio-client"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "bytes",
  "clap",
@@ -1444,14 +1444,14 @@ dependencies = [
 
 [[package]]
 name = "mercurio-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "bytes",
 ]
 
 [[package]]
 name = "mercurio-packets"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "bytes",
  "mercurio-core",
@@ -1459,14 +1459,14 @@ dependencies = [
 
 [[package]]
 name = "mercurio-plugin"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "wit-bindgen 0.64.1",
 ]
 
 [[package]]
 name = "mercurio-scram"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "base64",
  "getrandom 0.4.4",
@@ -1480,7 +1480,7 @@ dependencies = [
 
 [[package]]
 name = "mercurio-server"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "async-trait",
  "base64",
@@ -1508,7 +1508,7 @@ dependencies = [
 
 [[package]]
 name = "mercurio-storage"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1527,7 +1527,7 @@ dependencies = [
 
 [[package]]
 name = "mercurioctl"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "clap",
  "clap_complete",
@@ -1540,7 +1540,7 @@ dependencies = [
 
 [[package]]
 name = "mercuriod"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1962,7 +1962,7 @@ dependencies = [
 
 [[package]]
 name = "recado"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "base64",
  "clap",

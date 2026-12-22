@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.2](https://github.com/frenzox/mercurio/compare/mercurio-client-v0.6.1...mercurio-client-v0.6.2) - 2026-12-22
+
+### Fixed
+
+- *(client)* prevent QoS 2 PUBREC loss, preserve queued backlog, and tighten validation
+- *(client)* support IPv6 literals, match WS redirect schemes, and offload TLS setup
+
+### Other
+
+- format workspace with rustfmt
+
 ## [0.6.1](https://github.com/frenzox/mercurio/compare/mercurio-client-v0.6.0...mercurio-client-v0.6.1) - 2026-11-30
 
 ### Fixed

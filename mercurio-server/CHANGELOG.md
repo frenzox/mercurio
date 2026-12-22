@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.2](https://github.com/frenzox/mercurio/compare/mercurio-server-v0.7.1...mercurio-server-v0.7.2) - 2026-12-22
+
+### Fixed
+
+- *(server)* clear CONNACK session_present for MQTT 3.1 sessions
+- *(server)* harden TLS CRL/CN, WebSocket Origin, bans, $SYS expiry, and share rotation
+- *(server)* validate zero limits and mount points, bound pacing grace, and roll back unencodable writes
+- *(server)* harden session QoS, $CONTROL routing, mount points, and presence
+- *(server)* pace enhanced auth, enforce PROXY limits before TLS, and tighten parser
+- *(server)* bound writer backlog, lazily attach journals, and harden re-auth
+- *(server)* close delayed-will races, enforce retransmit expiry, and persist unlimited expiry
+- *(server)* block symlink traversal and fix metadata TOCTOU in http_dir
+- *(server)* block $-prefixed ACL targets from pattern substitution
+
+### Other
+
+- format workspace with rustfmt
+
 ## [0.7.1](https://github.com/frenzox/mercurio/compare/mercurio-server-v0.7.0...mercurio-server-v0.7.1) - 2026-11-30
 
 ### Other

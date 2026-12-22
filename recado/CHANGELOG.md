@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.3](https://github.com/frenzox/mercurio/compare/recado-v0.3.2...recado-v0.3.3) - 2026-12-22
+
+### Fixed
+
+- *(recado)* handle interrupts gracefully, prompt password first, and tighten CLI flags
+
+### Other
+
+- format workspace with rustfmt
+
 ## [0.3.2](https://github.com/frenzox/mercurio/compare/recado-v0.3.1...recado-v0.3.2) - 2026-11-30
 
 ### Other
