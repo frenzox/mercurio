@@ -1117,6 +1117,49 @@ impl<S: BatchStore + 'static> SessionManager<S> {
         }
     }
 
+    /// Updates the connection holder's owner and persists the updated session
+    /// owner after a successful MQTT 5 re-authentication.
+    pub(crate) async fn update_owner(
+        &self,
+        key: &SessionKey,
+        generation: u64,
+        owner: SessionOwner,
+    ) {
+        let session = {
+            let mut manager = self.shared.state.lock().await;
+            if let Some(slot) = manager
+                .connections
+                .get_mut(key)
+                .filter(|slot| slot.holder.generation == generation)
+            {
+                slot.holder.owner = Some(owner.clone());
+            }
+            manager
+                .sessions
+                .get(key)
+                .map(|s| s.session())
+                .filter(|s| s.generation() == generation)
+        };
+        if let Some(session) = session {
+            if self.shared.persistent.lock().unwrap().contains(key) {
+                let snapshot = session.snapshot().await;
+                let expiry_interval = snapshot
+                    .session_expiry
+                    .map(|d| d.as_secs().try_into().unwrap_or(u32::MAX - 1));
+                self.writers.write(
+                    key,
+                    Write::SaveSession(SessionState {
+                        client_id: key.client_id.clone(),
+                        subscriptions: snapshot.subscriptions,
+                        expiry_interval,
+                        expires_at: snapshot.expires_at,
+                        owner,
+                    }),
+                );
+            }
+        }
+    }
+
     /// Gives the client id back once the connection holding `lease` has
     /// finished with it.
     async fn release(&self, lease: &mut ConnectionLease) {
@@ -1445,7 +1488,7 @@ impl<S: BatchStore + 'static> SessionManager<S> {
         session.mark_restored(expiry, expires_at).await;
 
         if let Err(e) = session
-            .restore_subscriptions(state.subscriptions, broker)
+            .restore_subscriptions(state.subscriptions, broker, None)
             .await
         {
             error!("Failed to restore subscriptions of {}: {}", key, e);

@@ -766,7 +766,11 @@ async fn test_restored_subscription_keeps_granted_qos() {
     let broker = crate::broker::Broker::new(Arc::new(MemoryStore::new()));
 
     session
-        .restore_subscriptions(vec![StoredSubscription::new("r", QoS::AtMostOnce)], &broker)
+        .restore_subscriptions(
+            vec![StoredSubscription::new("r", QoS::AtMostOnce)],
+            &broker,
+            None,
+        )
         .await
         .unwrap();
     broker

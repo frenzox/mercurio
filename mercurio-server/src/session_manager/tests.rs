@@ -306,7 +306,7 @@ async fn test_a_client_whose_changes_were_given_up_is_stored_whole_again() {
     let subscription = StoredSubscription::new("a", QoS::AtLeastOnce);
     let broker = crate::broker::Broker::new(Arc::new(MemoryStore::new()));
     session
-        .restore_subscriptions(vec![subscription.clone()], &broker)
+        .restore_subscriptions(vec![subscription.clone()], &broker, None)
         .await
         .unwrap();
     manager
@@ -1988,6 +1988,7 @@ async fn test_a_deletion_abandoned_midway_still_unsubscribes() {
         .restore_subscriptions(
             vec![StoredSubscription::new("a", QoS::AtLeastOnce)],
             &broker,
+            None,
         )
         .await
         .unwrap();

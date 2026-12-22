@@ -13,7 +13,7 @@ use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::Mutex,
     task::AbortHandle,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tracing::info;
 
@@ -203,9 +203,26 @@ impl From<&ConnectPacket> for ClientSettings {
     }
 }
 
-/// What handling a PUBLISH or one of its acknowledgements gives: the
-/// packet to answer with, if any, and the write that stores what it
-/// changed, made along with the change.
+/// Outcome of handling an MQTT 5 AUTH packet during re-authentication.
+pub(crate) enum ReauthOutcome {
+    /// Re-authentication succeeded. `owner_changed` holds the updated
+    /// [`SessionOwner`] when the authenticated username changed.
+    Success {
+        response: ControlPacket,
+        owner_changed: Option<SessionOwner>,
+    },
+    /// Multi-step authentication continues with another challenge.
+    Continue(ControlPacket),
+    /// Authentication failed (counts against failed-login tracking).
+    AuthFailed(ReasonCode),
+}
+
+/// Sliding window for bounding per-connection re-authentication attempts.
+const REAUTH_WINDOW: Duration = Duration::from_secs(60);
+/// Maximum re-authentication exchanges allowed per connection within `REAUTH_WINDOW`.
+const MAX_REAUTHS_PER_WINDOW: usize = 10;
+/// Fallback timeout for `process_incoming` when called outside `Handler`.
+const DEFAULT_REAUTH_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) struct Handled {
     pub response: Option<ControlPacket>,
     pub write: Option<Write>,
@@ -280,6 +297,8 @@ struct State {
     pending_will: Option<(AbortHandle, WillMessage, u64)>,
     /// Re-authentication in progress, if any
     auth_exchange: Option<Exchange>,
+    /// Timestamps of recent `ReAuthenticate` starts on this connection
+    reauth_attempts: VecDeque<Instant>,
     /// Why the last re-authentication failed, in the method's words, for
     /// the DISCONNECT that follows
     auth_failure: Option<String>,
@@ -389,6 +408,7 @@ impl Session {
                     will_message,
                     pending_will: None,
                     auth_exchange: None,
+                    reauth_attempts: VecDeque::new(),
                     auth_failure: None,
                     verified_user: None,
                     peer: None,
@@ -468,6 +488,8 @@ impl Session {
             // Topic aliases only live as long as the connection [MQTT-3.3.2-7]
             session.topic_aliases.clear();
             session.outgoing_aliases.clear();
+            session.auth_exchange = None;
+            session.reauth_attempts.clear();
             session.send_topic_aliases = limits.send_topic_aliases;
             session.maximum_qos = limits.maximum_qos;
             session.retain_available = limits.retain_available;
@@ -663,11 +685,13 @@ impl Session {
         self.shared.state.lock().await.owner = owner;
     }
 
-    async fn handle_auth(
+    pub(crate) async fn handle_auth(
         &mut self,
         packet: AuthPacket,
         chain: &Chain,
-    ) -> Result<Option<ControlPacket>> {
+        timeout: Duration,
+        use_username_as_clientid: bool,
+    ) -> Result<ReauthOutcome> {
         // Take the exchange out before awaiting the plugin so the session lock
         // is never held across external auth I/O.
         let (method, mut exchange) = {
@@ -681,6 +705,18 @@ impl Session {
             };
             let exchange = match packet.reason {
                 ReasonCode::ReAuthenticate => {
+                    let now = Instant::now();
+                    while session
+                        .reauth_attempts
+                        .front()
+                        .is_some_and(|at| now.saturating_duration_since(*at) >= REAUTH_WINDOW)
+                    {
+                        session.reauth_attempts.pop_front();
+                    }
+                    if session.reauth_attempts.len() >= MAX_REAUTHS_PER_WINDOW {
+                        return Err(ReasonCode::MessageRateTooHigh.into());
+                    }
+                    session.reauth_attempts.push_back(now);
                     let client = session.client_info();
                     let Some(exchange) = chain.begin_auth(&client, &method) else {
                         return Err(ReasonCode::BadAuthenticationMethod.into());
@@ -700,26 +736,53 @@ impl Session {
         };
 
         let data = packet.properties.auth_data.map(|d| d.value);
-        let result = chain.step(&mut exchange, data.as_ref()).await;
+        let step = tokio::time::timeout(timeout, async {
+            let Some(_permit) = crate::server::login_permit().await else {
+                return AuthResult::failed(ReasonCode::ServerBusy);
+            };
+            chain.step(&mut exchange, data.as_ref()).await
+        })
+        .await;
+        let result = match step {
+            Ok(result) => result,
+            Err(_) => {
+                self.shared.state.lock().await.auth_exchange = None;
+                return Err(ReasonCode::ServerBusy.into());
+            }
+        };
 
         let mut session = self.shared.state.lock().await;
         match result {
             AuthResult::Success { username, data } => {
                 session.auth_exchange = None;
+                if use_username_as_clientid
+                    && username.as_deref() != Some(session.client_id.as_str())
+                {
+                    return Ok(ReauthOutcome::AuthFailed(ReasonCode::NotAuthorized));
+                }
+                let owner_changed = if session.owner.username != username {
+                    session.owner.username = username.clone();
+                    Some(session.owner.clone())
+                } else {
+                    None
+                };
                 session.verified_user = username;
                 // An AUTH with properties names its method [MQTT-3.15.2-1]
-                Ok(Some(ControlPacket::Auth(AuthPacket {
-                    reason: ReasonCode::Success,
-                    properties: AuthProperties {
-                        auth_method: Some(AuthenticationMethod::new(method)),
-                        auth_data: data.map(AuthenticationData::new),
-                        ..Default::default()
-                    },
-                })))
+                Ok(ReauthOutcome::Success {
+                    response: ControlPacket::Auth(AuthPacket {
+                        reason: ReasonCode::Success,
+                        properties: AuthProperties {
+                            auth_method: Some(AuthenticationMethod::new(method)),
+                            auth_data: data.map(AuthenticationData::new),
+                            ..Default::default()
+                        },
+                    }),
+                    owner_changed,
+                })
             }
             AuthResult::Continue(challenge) => {
                 session.auth_exchange = Some(exchange);
-                Ok(Some(ControlPacket::Auth(AuthPacket {
+                Ok(ReauthOutcome::Continue(ControlPacket::Auth(AuthPacket {
                     reason: ReasonCode::ContinueAuthentication,
                     properties: AuthProperties {
                         auth_method: Some(AuthenticationMethod::new(method)),
@@ -735,7 +798,7 @@ impl Session {
                 session.auth_exchange = None;
                 session.auth_failure =
                     reason_string.filter(|_| session.client.request_problem_information);
-                Err(reason.into())
+                Ok(ReauthOutcome::AuthFailed(reason))
             }
         }
     }
@@ -796,7 +859,17 @@ impl Session {
             }
             ControlPacket::PingReq(_) => Ok(Some(ControlPacket::PingResp(PingRespPacket {}))),
             ControlPacket::Disconnect(packet) => Ok(Some(ControlPacket::Disconnect(packet))),
-            ControlPacket::Auth(packet) => self.handle_auth(packet, chain).await,
+            ControlPacket::Auth(packet) => {
+                match self
+                    .handle_auth(packet, chain, DEFAULT_REAUTH_TIMEOUT, false)
+                    .await?
+                {
+                    ReauthOutcome::Success { response, .. } | ReauthOutcome::Continue(response) => {
+                        Ok(Some(response))
+                    }
+                    ReauthOutcome::AuthFailed(reason) => Err(reason.into()),
+                }
+            }
 
             // Some packets are not supposed to be received by the server.
             // Namely: ConnAck, UnsubAck, PingResp

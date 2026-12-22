@@ -308,6 +308,43 @@ impl MessageQueue {
         true
     }
 
+    /// Drops queued messages for which `keep` returns false, removes them from
+    /// the journal, and counts them under `cause`. Returns how many were dropped.
+    pub(crate) fn retain_matching(
+        &self,
+        mut keep: impl FnMut(&Message) -> bool,
+        cause: DropCause,
+    ) -> u64 {
+        let dropped = {
+            let mut state = self.state.lock().unwrap();
+            let QueueState {
+                messages,
+                bytes,
+                journal,
+                ..
+            } = &mut *state;
+            let before = messages.len();
+            let mut freed = 0;
+            let journal = journal.as_ref();
+            messages.retain(|(sequence, message)| {
+                if keep(message) {
+                    return true;
+                }
+                freed += payload_size(message);
+                if let Some(journal) = journal.filter(|_| message.qos != QoS::AtMostOnce) {
+                    journal.write(Write::Dequeue(*sequence));
+                }
+                false
+            });
+            *bytes -= freed;
+            (before - messages.len()) as u64
+        };
+        if dropped > 0 {
+            self.count_drop(cause, dropped);
+        }
+        dropped
+    }
+
     /// Puts back messages recorded by a previous run, keeping their order.
     pub(crate) fn restore(&self, messages: Vec<(u64, Message)>) {
         let mut state = self.state.lock().unwrap();
