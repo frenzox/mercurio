@@ -1,14 +1,14 @@
 //! `recado pub`.
 
-use std::io::{self, Read};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::Args;
 use mercurio_client::Bytes;
 use mercurio_client::{MessageProperties, MqttClient, QoS};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
-use crate::common::{qos_level, ConnectionArgs, WillArgs};
+use crate::common::{ConnectionArgs, WillArgs, qos_level, stop_signal};
 use crate::failure::Failure;
 
 #[derive(Args, Debug)]
@@ -116,6 +116,13 @@ fn parse_user_property(value: &str) -> Result<(String, String), String> {
 }
 
 pub async fn run(mut args: PubArgs) -> Result<(), Failure> {
+    // Ask for the password before reading standard input so `-u` prompting
+    // does not wait on piped or streaming stdin.
+    args.connection
+        .connect
+        .ask_password()
+        .map_err(|e| Failure::Usage(format!("can't read a password: {e}")))?;
+
     let payload = match (args.message.take(), &args.file) {
         _ if args.line => None,
         (Some(message), _) => Some(Bytes::from(message)),
@@ -126,12 +133,17 @@ pub async fn run(mut args: PubArgs) -> Result<(), Failure> {
         ),
         (None, None) => {
             let mut buffer = Vec::new();
-            io::stdin().read_to_end(&mut buffer)?;
+            let mut stdin = tokio::io::stdin();
+            tokio::select! {
+                _ = stop_signal() => return Ok(()),
+                res = stdin.read_to_end(&mut buffer) => {
+                    res?;
+                }
+            }
             Some(Bytes::from(buffer))
         }
     };
 
-    args.connection.connect.ask_password()?;
     // Connect to broker
     let options = args.will.apply(args.connection.to_connect_options()?);
     let client = MqttClient::connect(options).await?;
@@ -146,24 +158,42 @@ pub async fn run(mut args: PubArgs) -> Result<(), Failure> {
             properties.clone(),
         )
     };
-    match payload {
-        Some(payload) => publish(payload).await?,
+    let outcome: Result<(), Failure> = match payload {
+        Some(payload) => publish(payload).await.map_err(Failure::from),
         None => {
             let mut stdin = BufReader::new(tokio::io::stdin());
             let mut line = Vec::new();
-            while stdin.read_until(b'\n', &mut line).await? > 0 {
-                let text = line.strip_suffix(b"\n").unwrap_or(&line);
-                let text = text.strip_suffix(b"\r").unwrap_or(text);
-                if !text.is_empty() {
-                    publish(Bytes::copy_from_slice(text)).await?;
+            let stop = stop_signal();
+            tokio::pin!(stop);
+            loop {
+                let read = tokio::select! {
+                    _ = &mut stop => break Ok(()),
+                    res = stdin.read_until(b'\n', &mut line) => res,
+                };
+                match read {
+                    Ok(0) => break Ok(()),
+                    Ok(_) => {
+                        let text = line.strip_suffix(b"\n").unwrap_or(&line);
+                        let text = text.strip_suffix(b"\r").unwrap_or(text);
+                        if !text.is_empty() {
+                            if let Err(err) = publish(Bytes::copy_from_slice(text)).await {
+                                break Err(err.into());
+                            }
+                        }
+                        line.clear();
+                    }
+                    Err(e) => break Err(e.into()),
                 }
-                line.clear();
             }
         }
-    }
+    };
 
-    // Disconnect gracefully
-    client.disconnect().await?;
+    // Disconnect gracefully so interrupts do not fire the will
+    let disconnect = tokio::time::timeout(Duration::from_secs(1), client.disconnect()).await;
+    outcome?;
+    if let Ok(Err(e)) = disconnect {
+        return Err(e.into());
+    }
 
     Ok(())
 }

@@ -1,7 +1,7 @@
 //! Shared utilities for recado.
 
 use clap::{Args, ValueEnum};
-use mercurio_client::{cli::ConnectArgs, ConnectOptions, ProtocolVersion, QoS, Will};
+use mercurio_client::{ConnectOptions, ProtocolVersion, QoS, Will, cli::ConnectArgs};
 
 use crate::failure::Failure;
 
@@ -48,15 +48,15 @@ pub struct WillArgs {
     will_message: Option<String>,
 
     /// Will message QoS level (0, 1, or 2)
-    #[arg(long, default_value = "0", value_parser = qos_level)]
+    #[arg(long, default_value = "0", value_parser = qos_level, requires = "will_topic")]
     will_qos: QoS,
 
     /// Retain the will message on the broker
-    #[arg(long)]
+    #[arg(long, requires = "will_topic")]
     will_retain: bool,
 
     /// Seconds the broker waits before publishing the will (MQTT 5)
-    #[arg(long, default_value = "0")]
+    #[arg(long, default_value = "0", requires = "will_topic")]
     will_delay: u32,
 }
 
@@ -155,9 +155,27 @@ pub fn qos_level(value: &str) -> Result<QoS, String> {
     }
 }
 
+/// Ctrl-C, or SIGTERM as from `kill` or a service manager: either ends the
+/// run with a DISCONNECT, which tells the broker to drop the will.
+pub async fn stop_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+
+        if let Ok(mut terminate) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = terminate.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
 /// Initialize tracing/logging based on verbosity.
 pub fn init_logging(verbose: bool) {
-    use tracing_subscriber::{fmt, EnvFilter};
+    use tracing_subscriber::{EnvFilter, fmt};
 
     let filter = if verbose {
         EnvFilter::new("debug")

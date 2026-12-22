@@ -4,15 +4,15 @@ use std::cell::Cell;
 use std::io::{self, Write};
 use std::time::Duration;
 
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use clap::{Args, ValueEnum};
 use mercurio_client::{
     Event, MessageProperties, MqttClient, QoS, ReasonCode, RetainHandling, SubscriptionOptions,
 };
-use serde_json::{json, Value};
-use tokio::{signal, time::Instant};
+use serde_json::{Value, json};
+use tokio::time::Instant;
 
-use crate::common::{qos_level, ConnectionArgs, WillArgs};
+use crate::common::{ConnectionArgs, WillArgs, qos_level, stop_signal};
 use crate::failure::Failure;
 
 #[derive(Args, Debug)]
@@ -28,8 +28,8 @@ pub struct SubArgs {
     #[arg(short = 'q', long, default_value = "0", value_parser = qos_level)]
     qos: QoS,
 
-    /// Print topic name before each message
-    #[arg(short = 'T', long, conflicts_with = "format")]
+    /// Print topic name before each message (with `--format text`)
+    #[arg(short = 'T', long)]
     print_topic: bool,
 
     /// How to print each message: its payload as received, or a JSON
@@ -51,7 +51,7 @@ pub struct SubArgs {
 
     /// Reconnect after losing the connection, waiting this many seconds
     /// between attempts
-    #[arg(long)]
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     reconnect: Option<u64>,
 
     #[command(flatten)]
@@ -87,7 +87,16 @@ struct SubscriptionArgs {
 }
 
 pub async fn run(mut args: SubArgs) -> Result<(), Failure> {
-    args.connection.connect.ask_password()?;
+    if args.print_topic && args.format != Format::Text {
+        return Err(Failure::Usage(
+            "-T/--print-topic only applies to --format text (JSON output already includes the topic)"
+                .to_string(),
+        ));
+    }
+    args.connection
+        .connect
+        .ask_password()
+        .map_err(|e| Failure::Usage(format!("can't read a password: {e}")))?;
     // Connect to broker
     let mut options = args.will.apply(args.connection.to_connect_options()?);
     let reconnect = args.reconnect;
@@ -118,20 +127,6 @@ pub async fn run(mut args: SubArgs) -> Result<(), Failure> {
         .iter()
         .map(|t| (t.as_str(), subscription_options))
         .collect();
-    let subscribe = async {
-        let granted = client
-            .subscribe_with(&subscriptions, subscription.subscription_id)
-            .await?;
-        match granted.iter().find(|result| !result.success) {
-            Some(refused) => Err(refused_subscription(&refused.topic, refused.reason)),
-            None => Ok(()),
-        }
-    };
-    if let Err(failure) = subscribe.await {
-        let _ = client.disconnect().await;
-        return Err(failure);
-    }
-
     let received = Cell::new(0);
     let outcome = tokio::select! {
         _ = stop_signal() => Ok(()),
@@ -148,6 +143,12 @@ pub async fn run(mut args: SubArgs) -> Result<(), Failure> {
             Err(Failure::TimedOut(message))
         }
         outcome = async {
+            let granted = client
+                .subscribe_with(&subscriptions, subscription.subscription_id)
+                .await?;
+            if let Some(refused) = granted.iter().find(|result| !result.success) {
+                return Err(refused_subscription(&refused.topic, refused.reason));
+            }
             loop {
                 match client.recv().await {
                     Some(Event::Message {
@@ -180,10 +181,13 @@ pub async fn run(mut args: SubArgs) -> Result<(), Failure> {
                                 writeln!(out, "{line}")
                             }
                         };
-                        // The reader went away, as `head` does once it has
-                        // enough lines
-                        if written.is_err() {
-                            return Ok(());
+                        if let Err(err) = written {
+                            // The reader went away, as `head` does once it has
+                            // enough lines; other I/O errors (ENOSPC, EIO) fail.
+                            if err.kind() == io::ErrorKind::BrokenPipe {
+                                return Ok(());
+                            }
+                            return Err(err.into());
                         }
                         received.set(received.get() + 1);
                         if Some(received.get()) == args.count {
@@ -217,8 +221,8 @@ pub async fn run(mut args: SubArgs) -> Result<(), Failure> {
         } => outcome,
     };
 
-    // Disconnect gracefully
-    let _ = client.disconnect().await;
+    // Disconnect gracefully within a short bound so a stalled broker doesn't hang exit
+    let _ = tokio::time::timeout(Duration::from_secs(1), client.disconnect()).await;
 
     outcome
 }
@@ -227,24 +231,6 @@ fn refused_subscription(topic: &str, reason: ReasonCode) -> Failure {
     Failure::Rejected(format!(
         "the broker refused the subscription to {topic}: {reason}"
     ))
-}
-
-/// Ctrl-C, or SIGTERM as from `kill` or a service manager: either ends the
-/// run with a DISCONNECT, which tells the broker to drop the will.
-async fn stop_signal() {
-    #[cfg(unix)]
-    {
-        use signal::unix::{signal, SignalKind};
-
-        if let Ok(mut terminate) = signal(SignalKind::terminate()) {
-            tokio::select! {
-                _ = signal::ctrl_c() => {}
-                _ = terminate.recv() => {}
-            }
-            return;
-        }
-    }
-    let _ = signal::ctrl_c().await;
 }
 
 /// A message as `--format json` prints it. The payload is always there in
