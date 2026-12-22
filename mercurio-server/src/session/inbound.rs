@@ -151,25 +151,6 @@ impl Session {
             return Err(ReasonCode::ProtocolError.into());
         }
 
-        // Retaining on a new topic once the store is full; updating or
-        // clearing a retained topic is always allowed
-        let retains = packet.retain && packet.payload.as_ref().is_some_and(|p| !p.is_empty());
-        if let Some(max) = max_retained.filter(|_| retains) {
-            let full = broker
-                .retained_full(&packet.topic_name, max)
-                .await
-                .map_err(storage_failure)?;
-            if full {
-                warn!(
-                    "Retained messages full, refusing one on `{}`",
-                    packet.topic_name
-                );
-                return self
-                    .refuse_publish(&packet, ReasonCode::QuotaExceeded)
-                    .await;
-            }
-        }
-
         // A payload declared as UTF-8 text has to be valid UTF-8; QoS 0 has
         // no acknowledgement to say so, so it costs the connection
         let declares_text = packet
@@ -234,14 +215,22 @@ impl Session {
         let new_qos2 = packet
             .packet_id
             .filter(|_| packet.qos_level == QoS::ExactlyOnce && response.is_ok());
-        let result = self.forward(packet, broker, chain, response).await;
-        if let (Ok(_), Some(packet_id)) = (&result, new_qos2) {
-            self.shared
-                .state
-                .lock()
-                .await
-                .incoming_qos2
-                .insert(packet_id);
+        let result = self
+            .forward(packet, broker, chain, max_retained, response)
+            .await;
+        if let (Ok(ref ack), Some(packet_id)) = (&result, new_qos2) {
+            let accepted = matches!(
+                ack,
+                Some(ControlPacket::PubRec(rec)) if rec.reason.code() < 0x80
+            );
+            if accepted {
+                self.shared
+                    .state
+                    .lock()
+                    .await
+                    .incoming_qos2
+                    .insert(packet_id);
+            }
         }
         result
     }
@@ -253,6 +242,7 @@ impl Session {
         mut packet: PublishPacket,
         broker: &Broker<S>,
         chain: &Chain,
+        max_retained: Option<usize>,
         response: Result<Option<ControlPacket>>,
     ) -> Result<Option<ControlPacket>> {
         let mut hooked_properties = None;
@@ -373,16 +363,18 @@ impl Session {
             false => None,
         };
 
+        let qos_level = packet.qos_level;
+        let packet_id = packet.packet_id;
         // Publish to broker - convert topic to Arc<str> for cheap cloning to subscribers
         let topic: Arc<str> = packet.topic_name.into();
         let properties =
             hooked_properties.unwrap_or_else(|| message_properties(packet.properties.as_ref()));
         let message = Message {
-            packet_id: packet.packet_id,
+            packet_id,
             topic: Arc::clone(&topic),
             dup: packet.dup,
             retain: packet.retain,
-            qos: packet.qos_level,
+            qos: qos_level,
             payload: packet.payload,
             expires_at: Message::expiry_deadline(&properties),
             properties,
@@ -391,10 +383,27 @@ impl Session {
             share_group: None,
         };
 
-        let subscribers = broker
-            .publish_from(&topic, message, Some(self.publisher()))
+        let Some(subscribers) = broker
+            .publish_with_retained_limit(
+                &topic,
+                message,
+                Some(self.publisher()),
+                max_retained,
+                false,
+            )
             .await
-            .map_err(storage_failure)?;
+            .map_err(storage_failure)?
+        else {
+            warn!("Retained messages full, refusing one on `{}`", topic);
+            let refused = PublishPacket {
+                qos_level,
+                packet_id,
+                ..Default::default()
+            };
+            return self
+                .refuse_publish(&refused, ReasonCode::QuotaExceeded)
+                .await;
+        };
 
         // MQTT 5 publishers learn when nobody received the message
         let reports_reasons = self

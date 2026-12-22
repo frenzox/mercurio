@@ -1794,20 +1794,11 @@ where
             }
         }
 
-        // In-process clients don't reconnect, so a network client taking
-        // over their id would end them for good. They have no mount point,
-        // so only clients of listeners without one can collide with them.
         let mount_point = self.connection.mount_point().map(str::to_string);
         let key = SessionKey::new(
             mount_point.clone(),
             connect_packet.payload.client_id.clone(),
         );
-        if !self.local && self.session_manager.is_held_locally(&key) {
-            warn!("Client id {} belongs to an in-process client", key);
-            return self
-                .reject_connect(&connect_packet, ReasonCode::NotAuthorized)
-                .await;
-        }
 
         let protocol_version = connect_packet.protocol_version;
         let keepalive =
@@ -1835,11 +1826,13 @@ where
             *connect_packet,
             owner,
             expiry,
+            self.local,
         ))
         .await
         {
             Ok(start_result) => start_result,
-            Err(StartError::OwnedByAnother(connect_packet)) => {
+            Err(StartError::OwnedByAnother(connect_packet))
+            | Err(StartError::HeldLocally(connect_packet)) => {
                 return self
                     .reject_connect(&connect_packet, ReasonCode::NotAuthorized)
                     .await;
@@ -1892,9 +1885,6 @@ where
         let mut session = start_result.session;
         let mut lease = start_result.lease;
         let key = lease.key().clone();
-        if self.local {
-            self.session_manager.hold_locally(&key);
-        }
 
         session.set_verified_user(verified_user.clone()).await;
         session
@@ -1902,21 +1892,34 @@ where
             .await;
         // A ban added after the check above, while this client had yet to
         // claim its id, also missed it in addBan's walk of the connected
-        // clients. Checked again now that the id is held and the session
-        // shows who the client is, either this check or that walk sees the
-        // other; the connection then closes with Banned once it is up.
+        // clients. Recheck now before sending CONNACK or retransmissions,
+        // refusing immediately with Banned if matched.
         {
             let client_id = session.get_client_id().await;
             if self.banned(&client_id, verified_user.as_deref()) {
                 warn!(
-                    "Client `{}` was banned while connecting, closing",
+                    "Client `{}` was banned while connecting, refusing",
                     client_id
                 );
-                let close = Close::Admin {
-                    reason: ReasonCode::AdministrativeAction,
-                    send_will: false,
+                session.clear_will().await;
+                self.session_manager.delete_will(&key);
+                if self.local {
+                    self.session_manager.release_locally(&key);
+                }
+                let _ = self
+                    .refuse(
+                        protocol_version,
+                        client_maximum_packet_size,
+                        ReasonCode::Banned,
+                    )
+                    .await;
+                let end_expiry = if start_result.resume {
+                    expiry
+                } else {
+                    Some(Duration::ZERO)
                 };
-                self.session_manager.close_own(&lease, close).await;
+                self.session_manager.end_connection(lease, end_expiry).await;
+                return Ok(());
             }
         }
         let counters = session
@@ -3042,24 +3045,12 @@ async fn publish_will<St: MqttStore>(
     );
 
     let topic: Arc<str> = Arc::from(will.topic.as_str());
-    let mut retain = will.retain;
-    if retain && !will.payload.is_empty() {
-        if let Some(max) = max_retained {
-            if broker.retained_full(&topic, max).await.unwrap_or(false) {
-                warn!(
-                    "Retained message limit ({}) reached; publishing will of `{}` on `{}` without retain",
-                    max, key, topic
-                );
-                retain = false;
-            }
-        }
-    }
     let message = Message {
         packet_id: None, // Will messages don't have packet IDs
         topic: Arc::clone(&topic),
         dup: false,
         qos: will.qos,
-        retain,
+        retain: will.retain,
         payload: Some(will.payload),
         expires_at: Message::expiry_deadline(&will.properties),
         properties: will.properties,
@@ -3071,7 +3062,10 @@ async fn publish_will<St: MqttStore>(
         share_group: None,
     };
 
-    if let Err(e) = broker.publish(&topic, message).await {
+    if let Err(e) = broker
+        .publish_with_retained_limit(&topic, message, None, max_retained, true)
+        .await
+    {
         error!("Failed to publish will message: {}", e);
     }
 }

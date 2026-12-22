@@ -1678,8 +1678,24 @@ impl Plugin for DynamicSecurity {
                 };
                 let ok = match hash {
                     Some(hash) => {
-                        credentials::verify(&hash, &password)
-                            && bound.is_none_or(|bound| bound == client_id)
+                        let verified = credentials::verify(&hash, &password)
+                            && bound.is_none_or(|bound| bound == client_id);
+                        if verified {
+                            // Recheck current state after unlocked password hashing
+                            // so a password change, disable, delete, or client-id
+                            // rebind during verification cannot still succeed.
+                            let data = data.read().unwrap();
+                            data.clients
+                                .iter()
+                                .find(|c| c.username == username)
+                                .is_some_and(|c| {
+                                    !c.disabled
+                                        && c.password.as_deref() == Some(hash.as_str())
+                                        && c.clientid.as_ref().is_none_or(|b| b == &client_id)
+                                })
+                        } else {
+                            false
+                        }
                     }
                     None => {
                         let _ = Argon2::default().verify_password(&password, &unknown_user_hash());
