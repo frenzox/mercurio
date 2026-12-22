@@ -88,7 +88,7 @@ async fn connections_beyond_the_limit_are_refused() {
 }
 
 #[tokio::test]
-async fn keep_alive_is_capped_for_mqtt5_clients() {
+async fn keep_alive_is_capped_for_mqtt5_and_mqtt3_clients() {
     let addr = start_broker({
         let mut value = Limits::default();
         value.max_keepalive = Some(1);
@@ -103,7 +103,8 @@ async fn keep_alive_is_capped_for_mqtt5_clients() {
     let disconnect = read_until_closed(&mut stream).await;
     assert_eq!(common::disconnect_reason(&disconnect), 0x8d);
 
-    // MQTT 3.1.1 can't be told, so its keep-alive is left alone
+    // MQTT 3.1.1 cannot be told the capped value, so the server enforces
+    // max_keepalive as a server-side idle deadline (1.5x = 1.5s)
     let mut v3 = TcpStream::connect(addr).await.unwrap();
     v3.write_all(&[
         0x10, 0x0d, 0x00, 0x04, b'M', b'Q', b'T', b'T', 0x04, 0x02, 0x00, 0x00, 0x00, 0x01, b'v',
@@ -111,9 +112,7 @@ async fn keep_alive_is_capped_for_mqtt5_clients() {
     .await
     .unwrap();
     common::read_connack(&mut v3).await;
-    assert!(timeout(Duration::from_secs(2), v3.read(&mut [0u8; 1]))
-        .await
-        .is_err());
+    assert!(read_until_closed(&mut v3).await.is_empty());
 }
 
 #[tokio::test]

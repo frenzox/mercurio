@@ -53,6 +53,13 @@ pub enum TlsError {
     },
     #[error("No certificate revocation lists found in '{path}'")]
     NoRevocationLists { path: String },
+    #[error("Invalid certificate revocation list in '{path}': {reason}")]
+    InvalidRevocationList { path: String, reason: String },
+    #[error(
+        "Certificate revocation list in '{path}' is expired (past nextUpdate); refresh the CRL \
+         or set crl_allow_expired = true to permit stale CRLs"
+    )]
+    ExpiredRevocationList { path: String },
     #[error("Failed to read key from '{path}': {source}")]
     ReadKey {
         path: String,

@@ -57,6 +57,8 @@ pub struct MessageOrigin {
     pub client_id: String,
     /// The user name the client verified, if any
     pub username: Option<String>,
+    /// The listener mount point under which the publisher connected, if any
+    pub mount_point: Option<String>,
 }
 
 #[cfg(feature = "std")]

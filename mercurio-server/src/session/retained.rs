@@ -35,11 +35,22 @@ pub(super) struct RetainedDelivery {
 
 /// Whether the client that published `message` may still publish to its
 /// topic. Messages from the broker itself, such as `$SYS` ones, always may.
+///
+/// This is an identity-based check over `(client_id, username)` (plus
+/// `mount_point` when persisted on [`MessageOrigin`]); transient connection
+/// metadata such as peer IP, listener path, or TLS certificates is not
+/// persisted across a retained message's lifetime.
 async fn publisher_may_write(chain: &Chain, message: &Message) -> bool {
     let Some(origin) = &message.origin else {
         return true;
     };
-    let publisher = ClientInfo::new(origin.client_id.clone(), origin.username.clone());
+    let mut publisher = ClientInfo::new(origin.client_id.clone(), origin.username.clone());
+    if let Some(mount_point) = &origin.mount_point {
+        let mut conn =
+            crate::plugin::ConnectionInfo::new("", mercurio_core::protocol::ProtocolVersion::V5);
+        conn.mount_point = Some(mount_point.clone());
+        publisher.connection = Some(std::sync::Arc::new(conn));
+    }
     match is_control(&message.topic) {
         true => chain.may_control(&publisher, &message.topic).await,
         false => chain.may(&publisher, &message.topic, Access::Write).await,

@@ -421,4 +421,7 @@ fn crl_settings_need_a_crl() {
     let mut files = server_files().with_client_auth(fixture("root.pem"));
     files.crl_allow_unknown = true;
     assert!(Tls::new(files).is_err());
+    let mut files = server_files().with_client_auth(fixture("root.pem"));
+    files.crl_allow_expired = true;
+    assert!(Tls::new(files).is_err());
 }

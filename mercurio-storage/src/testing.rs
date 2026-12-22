@@ -981,6 +981,7 @@ async fn retained(store: &impl MqttStore) {
     kept.origin = Some(Arc::new(MessageOrigin {
         client_id: "c".into(),
         username: Some("alice".into()),
+        mount_point: Some("tenant/".into()),
     }));
     store
         .store_retained("a/b", Some(kept.clone()))

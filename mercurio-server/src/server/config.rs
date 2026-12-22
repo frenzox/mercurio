@@ -86,8 +86,11 @@ pub struct Limits {
     /// most, whatever Receive Maximum the client announces. Each holds its
     /// whole message in memory. 0 counts as 1.
     pub max_inflight: u16,
-    /// Longest keep-alive MQTT 5 clients may use; those asking for more, or
-    /// for none, are told to use this one instead.
+    /// Longest keep-alive clients may use; those asking for more, or for none
+    /// (`0`), are held to this server-side idle deadline. MQTT 5 clients are
+    /// told the capped value via CONNACK Server Keep Alive; MQTT 3.x has no
+    /// CONNACK property to advertise it, so the server-side deadline applies
+    /// silently. Must be greater than zero when set.
     pub max_keepalive: Option<u16>,
     /// Replace repeated topics with aliases for clients that accept them.
     /// Off by default: some client libraries announce support they don't
@@ -100,8 +103,11 @@ pub struct Limits {
     /// How long the persistent session of an MQTT 3.x client outlives its
     /// connection; forever if unset, as MQTT 3.x has no expiry of its own
     pub persistent_client_expiration: Option<Duration>,
-    /// Send a retained message to new subscribers only while the client
-    /// that published it may still publish to its topic.
+    /// Send a retained message to new subscribers only while the publisher's
+    /// identity (`client_id`, `username`, and `mount_point`) may still publish
+    /// to its topic. Transient connection metadata (peer address, listener
+    /// path, TLS certificate) is not persisted over a retained message's
+    /// lifetime.
     pub check_retain_source: bool,
     /// Subscriptions one session may hold; further ones are refused with
     /// Quota Exceeded. Each costs memory and work on every message.
@@ -312,6 +318,9 @@ impl ServerConfig {
         }
         if self.limits.max_connect_packet_size == 0 {
             return Some(ConfigErrorKind::ZeroLimit("max_connect_packet_size"));
+        }
+        if self.limits.max_keepalive == Some(0) {
+            return Some(ConfigErrorKind::ZeroLimit("max_keepalive"));
         }
         if self
             .limits
@@ -539,6 +548,9 @@ impl ListenerConfig {
         }
         if self.max_connect_packet_size == Some(0) {
             return Some(ConfigErrorKind::ZeroLimit("max_connect_packet_size"));
+        }
+        if self.max_keepalive == Some(0) {
+            return Some(ConfigErrorKind::ZeroLimit("max_keepalive"));
         }
         if self
             .max_connection_rate
