@@ -53,14 +53,7 @@ fn has(messages: &[String], line: &str) -> bool {
     messages.iter().any(|m| m.lines().any(|l| l == line))
 }
 
-fn memory_config() -> String {
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    format!("[server]\nport = {port}\n[admin]\nsocket = \"\"\n")
-}
+const MEMORY_CONFIG: &str = "[server]\nhost = \"127.0.0.1\"\nport = 0\n[admin]\nsocket = \"\"\n";
 
 fn terminate(broker: &Child) {
     // SAFETY: kill has no memory safety preconditions
@@ -72,7 +65,7 @@ fn ready_once_serving_and_stopping_on_shutdown() {
     let path = temp("socket");
     let _ = std::fs::remove_file(&path);
     let socket = UnixDatagram::bind(&path).unwrap();
-    let (mut broker, config) = start(&memory_config(), "ready", path.to_str().unwrap());
+    let (mut broker, config) = start(MEMORY_CONFIG, "ready", path.to_str().unwrap());
 
     let ready = received(&socket, "READY=1", Duration::from_secs(10));
     terminate(&broker);
@@ -93,7 +86,7 @@ fn abstract_socket_addresses_are_reached() {
     let name = format!("mercuriod-notify-{}", std::process::id());
     let address = SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
     let socket = UnixDatagram::bind_addr(&address).unwrap();
-    let (mut broker, config) = start(&memory_config(), "abstract", &format!("@{name}"));
+    let (mut broker, config) = start(MEMORY_CONFIG, "abstract", &format!("@{name}"));
 
     let ready = received(&socket, "READY=1", Duration::from_secs(10));
     let _ = broker.kill();

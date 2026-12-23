@@ -2,7 +2,8 @@
 #![cfg(unix)]
 
 use std::{
-    net::{TcpListener, TcpStream},
+    net::SocketAddr,
+    os::unix::net::UnixDatagram,
     path::PathBuf,
     process::{Child, Command, Output},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -67,29 +68,63 @@ struct Broker {
 impl Broker {
     fn start(name: &str, server: &str, auth: &str, jwt: &str) -> Broker {
         let dir = TempDir::new(name);
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let config = dir.config(port, server, auth, jwt);
+        let notify_path = dir.0.join("n");
+        let _ = std::fs::remove_file(&notify_path);
+        let notify = UnixDatagram::bind(&notify_path).unwrap();
+        let config = dir.config(0, server, auth, jwt);
         let log = std::fs::File::create(dir.0.join("log")).unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_mercuriod"))
             .arg("--config")
             .arg(&config)
+            .env("NOTIFY_SOCKET", &notify_path)
             .stdout(log.try_clone().unwrap())
             .stderr(log)
             .spawn()
             .unwrap();
-        let mut broker = Broker { child, port, dir };
+        let mut broker = Broker {
+            child,
+            port: 0,
+            dir,
+        };
         let deadline = Instant::now() + Duration::from_secs(10);
-        while TcpStream::connect(("127.0.0.1", port)).is_err() {
+        let mut buf = [0u8; 4096];
+        let mut ready = false;
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
             if let Some(status) = broker.child.try_wait().unwrap() {
-                panic!("the broker exited: {status}");
+                panic!("the broker exited: {status}\n{}", broker.log());
             }
-            assert!(Instant::now() < deadline, "the broker never listened");
-            std::thread::sleep(Duration::from_millis(50));
+            notify
+                .set_read_timeout(Some(left.min(Duration::from_millis(100))))
+                .unwrap();
+            match notify.recv(&mut buf) {
+                Ok(n) => {
+                    let msg = String::from_utf8_lossy(&buf[..n]);
+                    if msg.lines().any(|line| line == "READY=1") {
+                        ready = true;
+                        break;
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(e) => panic!("failed reading NOTIFY_SOCKET: {e}"),
+            }
         }
+        assert!(ready, "the broker never became ready\n{}", broker.log());
+        let log_text = broker.log();
+        broker.port = log_text
+            .lines()
+            .find_map(|line| {
+                let addr = line.split_once("Mercurio MQTT broker listening on ")?.1;
+                addr.split_whitespace()
+                    .next()?
+                    .parse::<SocketAddr>()
+                    .ok()
+                    .map(|a| a.port())
+            })
+            .unwrap_or_else(|| panic!("listening address missing from log:\n{log_text}"));
         broker
     }
 
