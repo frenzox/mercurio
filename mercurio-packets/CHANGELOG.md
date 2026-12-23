@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/frenzox/mercurio/compare/mercurio-packets-v0.3.1...mercurio-packets-v0.4.0) - 2026-12-23
+
+### Added
+
+- *(core,packets,scram,storage)* add standard traits and non_exhaustive markers
+
+### Fixed
+
+- *(packets,server,client,daemon)* harden PROXY v2, WASM HTTP/local, JWT expiry, redirects, and decoders
+- *(packets)* redact passwords and auth data in Debug output
+
 ## [0.3.1](https://github.com/frenzox/mercurio/compare/mercurio-packets-v0.3.0...mercurio-packets-v0.3.1) - 2026-12-22
 
 ### Fixed

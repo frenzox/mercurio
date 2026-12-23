@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0](https://github.com/frenzox/mercurio/compare/mercurio-server-v0.7.2...mercurio-server-v0.8.0) - 2026-12-23
+
+### Added
+
+- *(server)* use typed AclParseError and AddressRangeError instead of String
+- *(server)* add Debug/Clone/Eq traits, ConfigError::source, and move tracing-subscriber to dev-deps
+
+### Fixed
+
+- *(server,storage,daemon)* harden auth timing, HTTP openat, quotas, storage perms, dynsec, and Unix sockets
+- *(server,storage,daemon)* enforce max_keepalive on MQTT 3.x, fail closed on expired CRLs, persist retain mount_point, warn on plaintext bridge auth
+- *(packets,server,client,daemon)* harden PROXY v2, WASM HTTP/local, JWT expiry, redirects, and decoders
+- *(server,daemon)* close SCRAM, dynsec, retained quota, ban, and local-id TOCTOU races
+- *(server,daemon)* bound property accounting, topic aliases, WASM messages, and HTTP auth dedup
+- *(server)* enforce ACLs on session resume, retransmits, wills, and re-auth
+- *(server)* redact credentials, auth data, and channel bindings in Debug
+
+### Other
+
+- *(server)* update banned-while-connecting admin test for immediate CONNACK(Banned)
+- *(server)* erase rustls error types behind dyn Error in TlsError
+
 ## [0.7.2](https://github.com/frenzox/mercurio/compare/mercurio-server-v0.7.1...mercurio-server-v0.7.2) - 2026-12-22
 
 ### Fixed

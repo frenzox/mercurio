@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0](https://github.com/frenzox/mercurio/compare/mercurio-client-v0.6.2...mercurio-client-v0.7.0) - 2026-12-23
+
+### Added
+
+- *(client)* mark Event::Disconnected non_exhaustive, re-export EncodeError, and add traits
+
+### Fixed
+
+- *(client)* verify TLS handshake sigs in NoVerifier, bound pending_events, add max_reconnect_attempts
+- *(packets,server,client,daemon)* harden PROXY v2, WASM HTTP/local, JWT expiry, redirects, and decoders
+- *(client,plugin)* redact SCRAM tls-exporter and plugin config values in Debug
+
 ## [0.6.2](https://github.com/frenzox/mercurio/compare/mercurio-client-v0.6.1...mercurio-client-v0.6.2) - 2026-12-22
 
 ### Fixed

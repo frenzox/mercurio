@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.3](https://github.com/frenzox/mercurio/compare/mercurio-storage-v0.4.2...mercurio-storage-v0.4.3) - 2026-12-23
+
+### Added
+
+- *(core,packets,scram,storage)* add standard traits and non_exhaustive markers
+
+### Fixed
+
+- *(storage)* pin Postgres migration test indices to explicit constants
+- *(server,storage,daemon)* harden auth timing, HTTP openat, quotas, storage perms, dynsec, and Unix sockets
+- *(server,storage,daemon)* enforce max_keepalive on MQTT 3.x, fail closed on expired CRLs, persist retain mount_point, warn on plaintext bridge auth
+
 ## [0.4.2](https://github.com/frenzox/mercurio/compare/mercurio-storage-v0.4.1...mercurio-storage-v0.4.2) - 2026-12-22
 
 ### Fixed
