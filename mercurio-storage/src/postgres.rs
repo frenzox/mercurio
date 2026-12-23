@@ -301,6 +301,14 @@ const MIGRATIONS: &[&str] = &[
 /// `move_subscriptions` runs.
 const SUBSCRIPTIONS_TABLE: usize = 6;
 
+/// The migration that moves every table's primary key under its mount point.
+#[cfg(test)]
+const KEY_BY_MOUNT_POINT: usize = 8;
+
+/// The migration that adds `share_group` to queued and in-flight messages.
+#[cfg(test)]
+const MARK_SHARE_GROUPS: usize = 9;
+
 /// The SQLSTATE the fence triggers refuse a write with.
 const FENCED: &str = "MQ001";
 
@@ -2249,7 +2257,7 @@ mod tests {
     async fn test_migrates_messages_without_a_share_group() {
         let url = database_url();
         let _database = DATABASE.lock().await;
-        let marking = MIGRATIONS.len() - 1;
+        let marking = MARK_SHARE_GROUPS;
         database_at(
             &url,
             marking,
@@ -2377,7 +2385,7 @@ mod tests {
     async fn test_migrates_rows_under_their_sessions_mount_point() {
         let url = database_url();
         let _database = DATABASE.lock().await;
-        let keyed = MIGRATIONS.len() - 2;
+        let keyed = KEY_BY_MOUNT_POINT;
         database_at(
             &url,
             keyed,
