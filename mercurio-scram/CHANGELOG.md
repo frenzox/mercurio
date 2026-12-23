@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/frenzox/mercurio/compare/mercurio-scram-v0.3.0...mercurio-scram-v0.4.0) - 2026-12-23
+
+### Added
+
+- *(core,packets,scram,storage)* add standard traits and non_exhaustive markers
+
 ## [0.3.0](https://github.com/frenzox/mercurio/compare/mercurio-scram-v0.2.1...mercurio-scram-v0.3.0) - 2026-12-22
 
 ### Fixed

@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.4](https://github.com/frenzox/mercurio/compare/mercuriod-v0.5.3...mercuriod-v0.5.4) - 2026-12-23
+
+### Added
+
+- *(server)* use typed AclParseError and AddressRangeError instead of String
+- *(client)* mark Event::Disconnected non_exhaustive, re-export EncodeError, and add traits
+
+### Fixed
+
+- *(mercuriod)* eliminate ephemeral-port TOCTOU race in daemon tests
+- *(server,storage,daemon)* harden auth timing, HTTP openat, quotas, storage perms, dynsec, and Unix sockets
+- *(server,storage,daemon)* enforce max_keepalive on MQTT 3.x, fail closed on expired CRLs, persist retain mount_point, warn on plaintext bridge auth
+- *(packets,server,client,daemon)* harden PROXY v2, WASM HTTP/local, JWT expiry, redirects, and decoders
+- *(server,daemon)* close SCRAM, dynsec, retained quota, ban, and local-id TOCTOU races
+- *(server,daemon)* bound property accounting, topic aliases, WASM messages, and HTTP auth dedup
+
 ## [0.5.3](https://github.com/frenzox/mercurio/compare/mercuriod-v0.5.2...mercuriod-v0.5.3) - 2026-12-22
 
 ### Fixed

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.4](https://github.com/frenzox/mercurio/compare/mercurioctl-v0.2.3...mercurioctl-v0.2.4) - 2026-12-23
+
+### Added
+
+- *(client)* mark Event::Disconnected non_exhaustive, re-export EncodeError, and add traits
+
 ## [0.2.3](https://github.com/frenzox/mercurio/compare/mercurioctl-v0.2.2...mercurioctl-v0.2.3) - 2026-12-22
 
 ### Fixed

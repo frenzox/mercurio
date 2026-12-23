@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.4](https://github.com/frenzox/mercurio/compare/recado-v0.3.3...recado-v0.3.4) - 2026-12-23
+
+### Added
+
+- *(client)* mark Event::Disconnected non_exhaustive, re-export EncodeError, and add traits
+
 ## [0.3.3](https://github.com/frenzox/mercurio/compare/recado-v0.3.2...recado-v0.3.3) - 2026-12-22
 
 ### Fixed
