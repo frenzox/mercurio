@@ -285,18 +285,26 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     info!("Starting Mercurio MQTT broker on {}", listen_addr);
 
     let listener = bind_tcp(&listen_addr, interface).await?;
+    let bound_addr = listener
+        .local_addr()
+        .map(|addr| addr.to_string())
+        .unwrap_or_else(|_| listen_addr.clone());
 
     let websocket_listener = match config.server.websocket_port {
         Some(port) => {
             let websocket_addr = address(&config.server.host, port);
             let websocket_listener = bind_tcp(&websocket_addr, interface).await?;
-            info!("Serving MQTT over WebSocket on {}", websocket_addr);
+            let bound_websocket_addr = websocket_listener
+                .local_addr()
+                .map(|addr| addr.to_string())
+                .unwrap_or(websocket_addr);
+            info!("Serving MQTT over WebSocket on {}", bound_websocket_addr);
             Some(websocket_listener)
         }
         None => None,
     };
 
-    info!("Mercurio MQTT broker listening on {}", listen_addr);
+    info!("Mercurio MQTT broker listening on {}", bound_addr);
 
     let mut main = ListenerConfig::new(listener, Transport::Mqtt);
     main.tls = tls_config.clone();
