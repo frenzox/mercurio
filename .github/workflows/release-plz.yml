@@ -25,12 +25,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           for _ in $(seq 30); do
-            run=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow build \
-              --commit "$GITHUB_SHA" --event push \
-              --json databaseId --jq '.[0].databaseId')
+            run=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow build.yml \
+              --limit 20 --json databaseId,headSha,event \
+              --jq "[.[] | select(.headSha == \"$GITHUB_SHA\" and .event == \"push\")][0].databaseId // empty")
             [ -n "$run" ] && break
             sleep 10
           done
+          if [ -z "$run" ]; then
+            echo "Timed out waiting for build workflow run on $GITHUB_SHA" >&2
+            exit 1
+          fi
           gh run watch "$run" --repo "$GITHUB_REPOSITORY" --exit-status --interval 30
       # GITHUB_TOKEN's tags start no workflows, so packages.yml wouldn't run
       # for a mercuriod release; the app's token does
