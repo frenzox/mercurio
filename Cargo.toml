@@ -55,7 +55,7 @@ clap_complete = "4"
 futures-util = { version = "0.3", default-features = false }
 getrandom = "0.4"
 pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
-rpassword = "7"
+rpassword = "8"
 rustls = "0.23.46"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.154"
